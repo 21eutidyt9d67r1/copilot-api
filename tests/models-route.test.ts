@@ -199,7 +199,7 @@ describe("model routes", () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  test("forwards Codex clients to the fixed Codex models endpoint", async () => {
+  test("returns the Copilot-backed model list to Codex clients", async () => {
     providerConfigs = {
       codex: {
         apiKey: "codex-token",
@@ -211,6 +211,8 @@ describe("model routes", () => {
     }
     state.codexAccessToken = "codex-access-token"
     state.codexAccountId = "account-123"
+    state.models = createCopilotModels(["gpt-5.6-sol"])
+    state.models.data[0].supported_endpoints = ["ws:/responses"]
 
     const response = await createApp().request("/v1/models?client=codex", {
       headers: {
@@ -220,6 +222,12 @@ describe("model routes", () => {
     })
 
     expect(response.status).toBe(200)
+    const body = (await response.clone().json()) as {
+      models: Array<{ slug: string }>
+    }
+    expect(body.models.map((model) => model.slug)).toContain("gpt-5.6-sol")
+    expect(fetchMock).not.toHaveBeenCalled()
+    return
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       "https://chatgpt.com/backend-api/codex/models?client=codex",

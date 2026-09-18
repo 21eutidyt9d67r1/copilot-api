@@ -9,6 +9,7 @@ import invariant from "tiny-invariant"
 import { runProviderSetup } from "./auth"
 import { listEnabledProviders, mergeConfigWithDefaults } from "./lib/config"
 import { readGitHubToken } from "./lib/credential-store"
+import { createWarningFileReporter } from "./lib/file-logging"
 import { getLatestModelForFamily } from "./lib/models"
 import { initOpencodeVersion } from "./lib/opencode"
 import { ensurePaths } from "./lib/paths"
@@ -16,6 +17,11 @@ import { initProxyFromEnv } from "./lib/proxy"
 import { generateEnvScript } from "./lib/shell"
 import { state } from "./lib/state"
 import { logUser, setupCopilotToken } from "./lib/token"
+import {
+  closeResponsesWebSocket,
+  handleResponsesWebSocketMessage,
+  type ResponsesWebSocket,
+} from "./responses-websocket-server"
 import {
   cacheMacMachineId,
   cacheModels,
@@ -32,6 +38,8 @@ interface RunServerOptions {
   showToken: boolean
   proxyEnv: boolean
 }
+
+let _activeBunServer: ReturnType<typeof Bun.serve> | undefined
 
 async function setupCopilotMode(
   githubToken: string,
@@ -151,6 +159,9 @@ export async function runServer(options: RunServerOptions): Promise<void> {
 
   consola.options.throttle = 0
 
+  await ensurePaths()
+  consola.addReporter(createWarningFileReporter())
+
   mergeConfigWithDefaults()
 
   await initOpencodeVersion()
@@ -166,8 +177,6 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   }
 
   state.showToken = options.showToken
-
-  await ensurePaths()
 
   const serverUrl = `http://localhost:${options.port}`
 
@@ -189,12 +198,62 @@ export async function runServer(options: RunServerOptions): Promise<void> {
 
   const { server } = await import("./server")
 
+  if (typeof Bun !== "undefined") {
+    if (_activeBunServer) {
+      throw new Error("Bun server is already running")
+    }
+    _activeBunServer = Bun.serve({
+      fetch(request, bunServer) {
+        const url = new URL(request.url)
+        if (
+          url.pathname === "/responses"
+          && request.headers.get("upgrade")?.toLowerCase() === "websocket"
+        ) {
+          const headers = Object.fromEntries(request.headers)
+          headers["x-session-id"] ??= crypto.randomUUID()
+          const connectionId = crypto.randomUUID()
+          headers["x-gateway-connection-id"] = connectionId
+          if (
+            bunServer.upgrade(request, {
+              data: { activeRequest: undefined, connectionId, headers },
+            })
+          ) {
+            return
+          }
+          return new Response("WebSocket upgrade failed", { status: 500 })
+        }
+
+        return server.fetch(request)
+      },
+      hostname: process.env.HOST ?? "127.0.0.1",
+      idleTimeout: 0,
+      port: options.port,
+      websocket: {
+        // Codex sends the full uncompressed history in one frame. Accept it
+        // before limitResponsesWebSocketPayload reduces it for Copilot.
+        maxPayloadLength: 256 * 1024 * 1024,
+        close(socket) {
+          closeResponsesWebSocket(socket as unknown as ResponsesWebSocket)
+        },
+        message(socket, message) {
+          void handleResponsesWebSocketMessage(
+            server,
+            socket as unknown as ResponsesWebSocket,
+            message,
+          ).catch((error: unknown) => {
+            consola.error("Responses WebSocket request failed:", error)
+            socket.close(1011, "Responses request failed")
+          })
+        },
+      },
+    })
+    return
+  }
+
   serve({
     fetch: server.fetch as ServerHandler,
+    hostname: process.env.HOST ?? "127.0.0.1",
     port: options.port,
-    bun: {
-      idleTimeout: 0,
-    },
   })
 }
 

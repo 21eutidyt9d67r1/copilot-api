@@ -60,6 +60,8 @@ function writeCodexCredentials(
 }
 
 function runScript(tempDir: string, script: string): string {
+  const codexHome = path.join(tempDir, "codex-home")
+  fs.mkdirSync(codexHome, { recursive: true })
   const result = Bun.spawnSync({
     cmd: [process.execPath, "--eval", script],
     cwd,
@@ -68,6 +70,7 @@ function runScript(tempDir: string, script: string): string {
       COPILOT_API_HOME: tempDir,
       COPILOT_API_OAUTH_APP: "",
       COPILOT_API_ENTERPRISE_URL: "",
+      CODEX_HOME: codexHome,
     },
   })
 
@@ -163,6 +166,41 @@ describe("provider resolver", () => {
       type: "openai-responses",
       authType: "oauth2",
       baseUrl: "https://chatgpt.com/backend-api",
+    })
+  })
+
+  test("reuses an existing Codex CLI login", () => {
+    const tempDir = createTempDir()
+    const codexHome = path.join(tempDir, "codex-home")
+    fs.mkdirSync(codexHome, { recursive: true })
+    writeConfigFile(tempDir, {})
+    const jwtPayload = Buffer.from(
+      JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }),
+    ).toString("base64url")
+    fs.writeFileSync(
+      path.join(codexHome, "auth.json"),
+      JSON.stringify({
+        auth_mode: "chatgpt",
+        tokens: {
+          access_token: `header.${jwtPayload}.signature`,
+          account_id: "acct_cli",
+          refresh_token: "codex-cli-refresh-token",
+        },
+      }),
+      "utf8",
+    )
+
+    const output = runScript(
+      tempDir,
+      'const { resolveProviderConfig } = await import("./src/lib/provider-resolver"); const { stopCodexRefreshLoop } = await import("./src/lib/token"); console.log(JSON.stringify(await resolveProviderConfig("codex"))); stopCodexRefreshLoop();',
+    )
+
+    expect(JSON.parse(output)).toMatchObject({
+      apiKey: `header.${jwtPayload}.signature`,
+      authType: "oauth2",
+      baseUrl: "https://chatgpt.com/backend-api",
+      name: "codex",
+      type: "openai-responses",
     })
   })
 

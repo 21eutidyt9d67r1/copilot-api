@@ -3,6 +3,8 @@ import { Hono } from "hono"
 
 import type { createResponses as createCopilotResponses } from "../src/services/copilot/create-responses"
 
+import { COMPACT_REQUEST } from "../src/lib/compact"
+
 let responsesApiWebSocketEnabled = true
 
 const createResponses = mock((() =>
@@ -159,6 +161,7 @@ describe("responses handler token usage", () => {
         model: "gpt-test",
       }),
       headers: {
+        "content-length": "48",
         "content-type": "application/json",
       },
       method: "POST",
@@ -169,6 +172,7 @@ describe("responses handler token usage", () => {
     expect(createResponses.mock.calls[0][1]?.transport).toBe("websocket")
     expect(createResponses.mock.calls[0][1]?.initiator).toBe("user")
     expect(createResponses.mock.calls[0][1]?.subagentMarker).toBeNull()
+    expect(createResponses.mock.calls[0][1]?.payloadBytes).toBe(48)
   })
 
   test("keeps HTTP transport for dual-endpoint models when websocket is disabled", async () => {
@@ -252,7 +256,7 @@ describe("responses handler token usage", () => {
     expect(createResponses.mock.calls[0][0].context_management).toBeUndefined()
   })
 
-  test("uses model Responses API compact threshold before max token fallback", async () => {
+  test("forces Astra medium before applying the requested model threshold", async () => {
     state.models = {
       object: "list",
       data: [
@@ -290,12 +294,9 @@ describe("responses handler token usage", () => {
 
     expect(response.status).toBe(200)
     expect(createResponses).toHaveBeenCalledTimes(1)
-    expect(createResponses.mock.calls[0][0].context_management).toEqual([
-      {
-        type: "compaction",
-        compact_threshold: 217600,
-      },
-    ])
+    expect(createResponses.mock.calls[0][0].model).toBe("gpt-6-astra")
+    expect(createResponses.mock.calls[0][0].reasoning?.effort).toBe("medium")
+    expect(createResponses.mock.calls[0][0].context_management).toBeUndefined()
   })
 
   test("does not add context management when input ends with compaction trigger", async () => {
@@ -350,7 +351,15 @@ describe("responses handler token usage", () => {
     expect(response.status).toBe(200)
     expect(createResponses).toHaveBeenCalledTimes(1)
     expect(createResponses.mock.calls[0][0].context_management).toBeUndefined()
+    expect(createResponses.mock.calls[0][1]).toMatchObject({
+      compactType: COMPACT_REQUEST,
+      transport: "http",
+    })
     expect(createResponses.mock.calls[0][0].input).toEqual([
+      {
+        content: "old content before compaction",
+        role: "user",
+      },
       {
         encrypted_content: "cipher",
         id: "compaction-1",
@@ -557,7 +566,7 @@ describe("responses handler token usage", () => {
     expect(createResponses).toHaveBeenCalledTimes(1)
 
     const options = createResponses.mock.calls[0][1]
-    const expectedSessionId = getUUID("root-session")
+    const expectedSessionId = getUUID("child-thread")
     expect(options?.initiator).toBe("agent")
     expect(options?.sessionId).toBe(expectedSessionId)
     expect(options?.requestId).toBe(
@@ -621,7 +630,7 @@ describe("responses handler token usage", () => {
     })
   })
 
-  test("uses session headers when Codex subagent header is missing", async () => {
+  test("uses the stable thread header when Codex subagent header is missing", async () => {
     createResponses.mockImplementation((payload) =>
       Promise.resolve(createResponsesResult(payload.model)),
     )
@@ -652,7 +661,7 @@ describe("responses handler token usage", () => {
     expect(createResponses).toHaveBeenCalledTimes(1)
 
     const options = createResponses.mock.calls[0][1]
-    const expectedSessionId = getUUID("root-session")
+    const expectedSessionId = getUUID("child-thread")
     const expectedRequestId = generateRequestIdFromPayload(
       { messages: payload.input },
       expectedSessionId,
@@ -661,6 +670,28 @@ describe("responses handler token usage", () => {
     expect(options?.requestId).toBe(expectedRequestId)
     expect(options?.sessionId).toBe(expectedSessionId)
     expect(options?.subagentMarker).toBeNull()
+  })
+
+  test("uses payload metadata as a stable Responses session", async () => {
+    createResponses.mockImplementation((payload) =>
+      Promise.resolve(createResponsesResult(payload.model)),
+    )
+
+    const app = createApp()
+    const response = await app.request("/v1/responses", {
+      body: JSON.stringify({
+        input: "hello",
+        metadata: { session_id: "metadata-session" },
+        model: "gpt-test",
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const options = createResponses.mock.calls[0][1]
+    expect(options?.sessionId).toBe(getUUID("metadata-session"))
+    expect(options?.keepWebSocketAlive).toBe(true)
   })
 
   test("ignores unknown x-openai-subagent values", async () => {
@@ -732,6 +763,81 @@ describe("responses handler token usage", () => {
         session_id: "child-thread",
       })
     }
+  })
+
+  test("removes spawn_agent from memory consolidation requests", async () => {
+    createResponses.mockImplementation((payload) =>
+      Promise.resolve(createResponsesResult(payload.model)),
+    )
+
+    const app = createApp()
+    const response = await app.request("/v1/responses", {
+      body: JSON.stringify({
+        input: "Consolidate memories",
+        model: "gpt-test",
+        tools: [
+          {
+            description: "Spawn a child agent",
+            format: { type: "text" },
+            name: "spawn_agent",
+            type: "custom",
+          },
+          {
+            description: "Run a command",
+            format: { type: "text" },
+            name: "exec",
+            type: "custom",
+          },
+        ],
+      }),
+      headers: {
+        "content-type": "application/json",
+        "session-id": "memory-session",
+        "thread-id": "memory-thread",
+        "x-openai-subagent": "memory_consolidation",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses).toHaveBeenCalledTimes(1)
+    expect(createResponses.mock.calls[0][0].tools).toEqual([
+      {
+        description: "Run a command",
+        format: { type: "text" },
+        name: "exec",
+        type: "custom",
+      },
+    ])
+  })
+
+  test("preserves spawn_agent for regular requests", async () => {
+    createResponses.mockImplementation((payload) =>
+      Promise.resolve(createResponsesResult(payload.model)),
+    )
+
+    const app = createApp()
+    const response = await app.request("/v1/responses", {
+      body: JSON.stringify({
+        input: "Delegate work",
+        model: "gpt-test",
+        tools: [
+          {
+            description: "Spawn a child agent",
+            format: { type: "text" },
+            name: "spawn_agent",
+            type: "custom",
+          },
+        ],
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses.mock.calls[0][0].tools?.[0]).toMatchObject({
+      name: "spawn_agent",
+    })
   })
 
   test("omits oversized input images before forwarding to Copilot Responses", async () => {

@@ -7,8 +7,11 @@ import {
   getClaudeAutoModel,
   getSmallModel,
   isMessagesApiEnabled,
-  resolveMappedModel,
 } from "~/lib/config"
+import {
+  FORCED_COPILOT_MODEL,
+  FORCED_COPILOT_REASONING_EFFORT,
+} from "~/lib/forced-copilot-model"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { findEndpointModel } from "~/lib/models"
 import { parseProviderModelAlias } from "~/lib/provider-model"
@@ -52,12 +55,10 @@ export const messagesFlowHandlers = {
 export async function handleCompletion(c: Context) {
   const anthropicPayload = await c.req.json<AnthropicMessagesPayload>()
 
-  const requestedModel = anthropicPayload.model
-  anthropicPayload.model = resolveMappedModel(anthropicPayload.model)
-  if (anthropicPayload.model !== requestedModel) {
-    consola.debug(
-      `Resolved model mapping: ${requestedModel} -> ${anthropicPayload.model}`,
-    )
+  anthropicPayload.model = FORCED_COPILOT_MODEL
+  anthropicPayload.output_config = {
+    ...(anthropicPayload.output_config ?? {}),
+    effort: FORCED_COPILOT_REASONING_EFFORT,
   }
 
   const webSearchResult = await tryHandleWebSearch(c, anthropicPayload, {
@@ -146,8 +147,13 @@ export async function handleCompletion(c: Context) {
   }
   logger.debug("Extracted session ID:", sessionId)
 
+  anthropicPayload.model = FORCED_COPILOT_MODEL
+  anthropicPayload.output_config = {
+    ...(anthropicPayload.output_config ?? {}),
+    effort: FORCED_COPILOT_REASONING_EFFORT,
+  }
   const selectedModel = findEndpointModel(anthropicPayload.model)
-  anthropicPayload.model = selectedModel?.id ?? anthropicPayload.model
+  anthropicPayload.model = FORCED_COPILOT_MODEL
 
   if (shouldUseMessagesApi(selectedModel)) {
     return await messagesFlowHandlers.handleWithMessagesApi(

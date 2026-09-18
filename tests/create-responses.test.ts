@@ -18,7 +18,9 @@ import {
   buildResponsesWebSocketPayload,
   buildResponsesWebSocketUrl,
   createResponses,
+  limitResponsesWebSocketPayload,
   prepareResponsesWebSocketRequest,
+  recoverInvalidEncryptedInput,
 } from "../src/services/copilot/create-responses"
 
 const originalFetch = globalThis.fetch
@@ -94,10 +96,158 @@ afterEach(() => {
 })
 
 describe("createResponses", () => {
-  test("keeps HTTP responses requests using x-initiator header", async () => {
+  test("replaces only the encrypted item explicitly rejected by Copilot", () => {
+    const rejected = {
+      encrypted_content: "rejected-cipher",
+      id: "compaction-1",
+      type: "compaction",
+    }
+    const retained = {
+      encrypted_content: "retained-cipher",
+      id: "reasoning-1",
+      summary: [{ text: "Retained summary", type: "summary_text" }],
+      type: "reasoning",
+    }
     const payload: ResponsesPayload = {
-      input: "hello",
+      input: [
+        { content: "Keep this user request", role: "user" },
+        rejected,
+        retained,
+      ],
       model: "gpt-test",
+    }
+
+    const recovered = recoverInvalidEncryptedInput(payload, "rejected-cipher")
+
+    expect(recovered?.input).toEqual([
+      { content: "Keep this user request", role: "user" },
+      {
+        content:
+          "Earlier compacted context is unavailable because its encrypted state belonged to a closed upstream connection. Continue from the remaining plaintext conversation and ask for missing details if needed.",
+        role: "developer",
+        type: "message",
+      },
+      retained,
+    ])
+    expect(payload.input).toEqual([
+      { content: "Keep this user request", role: "user" },
+      rejected,
+      retained,
+    ])
+  })
+
+  test("refuses ambiguous encrypted recovery", () => {
+    const payload: ResponsesPayload = {
+      input: [
+        { encrypted_content: "duplicate", type: "reasoning" },
+        { encrypted_content: "duplicate", type: "compaction" },
+      ],
+      model: "gpt-test",
+    }
+
+    expect(recoverInvalidEncryptedInput(payload, "duplicate")).toBeNull()
+  })
+
+  test("removes all encrypted state when an upstream redaction matches none", () => {
+    const payload: ResponsesPayload = {
+      input: [
+        { content: "Keep this user request", role: "user" },
+        {
+          encrypted_content: "first-provider-cipher",
+          summary: [
+            { text: "Recovered reasoning summary", type: "summary_text" },
+          ],
+          type: "reasoning",
+        },
+        { encrypted_content: "second-provider-cipher", type: "compaction" },
+      ],
+      model: "gpt-test",
+    }
+
+    expect(recoverInvalidEncryptedInput(payload, "gAAA...YNmu")?.input).toEqual(
+      [
+        { content: "Keep this user request", role: "user" },
+        {
+          content: [
+            { text: "Recovered reasoning summary", type: "output_text" },
+          ],
+          phase: "commentary",
+          role: "assistant",
+          type: "message",
+        },
+        {
+          content:
+            "Earlier compacted context is unavailable because its encrypted state belonged to a closed upstream connection. Continue from the remaining plaintext conversation and ask for missing details if needed.",
+          role: "developer",
+          type: "message",
+        },
+      ],
+    )
+  })
+
+  test("recovers a redacted rejection when only one encrypted item exists", () => {
+    const payload: ResponsesPayload = {
+      input: [
+        { content: "Keep this", role: "user" },
+        {
+          encrypted_content: "full-cipher-hidden-by-upstream",
+          id: "compaction-1",
+          type: "compaction",
+        },
+      ],
+      model: "gpt-test",
+    }
+
+    expect(
+      recoverInvalidEncryptedInput(payload, "gAAA...wwM=")?.input,
+    ).toHaveLength(2)
+    expect(
+      recoverInvalidEncryptedInput(payload, "id:compaction-1")?.input,
+    ).toHaveLength(2)
+  })
+
+  test("uses redacted cipher boundaries to select one encrypted item", () => {
+    const payload: ResponsesPayload = {
+      input: [
+        {
+          encrypted_content: "gAAA-first-other",
+          id: "reasoning-1",
+          type: "reasoning",
+        },
+        {
+          encrypted_content: "gAAA-target-U1UW",
+          id: "reasoning-2",
+          type: "reasoning",
+        },
+      ],
+      model: "gpt-test",
+    }
+
+    const recovered = recoverInvalidEncryptedInput(payload, "gAAA...U1UW")
+    expect(recovered?.input).toEqual([
+      {
+        encrypted_content: "gAAA-first-other",
+        id: "reasoning-1",
+        type: "reasoning",
+      },
+      {
+        content:
+          "Earlier compacted context is unavailable because its encrypted state belonged to a closed upstream connection. Continue from the remaining plaintext conversation and ask for missing details if needed.",
+        role: "developer",
+        type: "message",
+      },
+    ])
+  })
+
+  test("keeps HTTP responses requests using x-initiator header", async () => {
+    const encryptedReasoning = {
+      encrypted_content: "opaque-provider-state",
+      type: "reasoning",
+    }
+    const payload: ResponsesPayload = {
+      input: [{ content: "hello", role: "user" }, encryptedReasoning],
+      model: "gpt-test",
+      previous_response_id: "response-from-another-connection",
     }
 
     await createResponses(payload, {
@@ -119,8 +269,77 @@ describe("createResponses", () => {
       string,
       unknown
     >
+    expect(body.input).toEqual([
+      { content: "hello", role: "user" },
+      encryptedReasoning,
+    ])
+    expect(body.previous_response_id).toBeUndefined()
     expect(body.initiator).toBeUndefined()
     expect(body.type).toBeUndefined()
+  })
+
+  test("retries HTTP responses after replacing rejected encrypted input", async () => {
+    fetchMock
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "invalid_request_body",
+                message:
+                  "The encrypted content gAAA...Xjg= could not be verified. Reason: Encrypted content could not be decrypted or parsed.",
+              },
+            }),
+            {
+              headers: { "content-type": "application/json" },
+              status: 400,
+            },
+          ),
+        ),
+      )
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(createResponsesResult("gpt-test")), {
+            headers: { "content-type": "application/json" },
+            status: 200,
+          }),
+        ),
+      )
+
+    const response = await createResponses(
+      {
+        input: [
+          { content: "Keep this", role: "user" },
+          {
+            encrypted_content: "gAAA-full-cipher-Xjg=",
+            id: "reasoning-1",
+            summary: [{ text: "Recovered summary", type: "summary_text" }],
+            type: "reasoning",
+          },
+        ],
+        model: "gpt-test",
+        previous_response_id: "unsupported-response-id",
+      },
+      {
+        initiator: "user",
+        requestId: "request-1",
+        vision: false,
+      },
+    )
+
+    expect(response).toEqual(createResponsesResult("gpt-test"))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const firstBody = JSON.parse(
+      fetchMock.mock.calls[0]?.[1]?.body as string,
+    ) as ResponsesPayload
+    const retryBody = JSON.parse(
+      fetchMock.mock.calls[1]?.[1]?.body as string,
+    ) as ResponsesPayload
+    expect(firstBody.previous_response_id).toBeUndefined()
+    expect(JSON.stringify(retryBody.input)).not.toContain(
+      "gAAA-full-cipher-Xjg=",
+    )
+    expect(JSON.stringify(retryBody.input)).toContain("Recovered summary")
   })
 
   test("sets subagent interaction headers for HTTP responses requests", async () => {
@@ -151,6 +370,77 @@ describe("createResponses", () => {
     expect(requestInit.headers["x-interaction-type"]).toBe(
       "conversation-subagent",
     )
+    const body = JSON.parse(requestInit.body as string) as ResponsesPayload
+    expect(body.prompt_cache_key).toMatch(/^copilot-api:[a-f0-9]{32}$/)
+  })
+
+  test("preserves caller-provided prompt cache keys", async () => {
+    await createResponses(
+      {
+        input: "hello",
+        model: "gpt-test",
+        prompt_cache_key: "caller-cache-key",
+      },
+      {
+        initiator: "user",
+        requestId: "request-cache-key",
+        sessionId: "interaction-cache-key",
+        vision: false,
+      },
+    )
+
+    const body = JSON.parse(
+      fetchMock.mock.calls[0]?.[1]?.body as string,
+    ) as ResponsesPayload
+    expect(body.prompt_cache_key).toBe("caller-cache-key")
+  })
+
+  test("removes unstable encrypted state from tool outputs", async () => {
+    await createResponses(
+      {
+        input: [
+          {
+            call_id: "call-1",
+            encrypted_content: "unstable-output-cipher",
+            output: [
+              {
+                encrypted_content: "nested-output-cipher",
+                text: "tool result",
+                type: "input_text",
+              },
+            ],
+            type: "function_call_output",
+          },
+          {
+            encrypted_content: "reasoning-cipher",
+            summary: [],
+            type: "reasoning",
+          },
+        ],
+        model: "gpt-test",
+      },
+      {
+        initiator: "user",
+        requestId: "request-encrypted-tool-output",
+        vision: false,
+      },
+    )
+
+    const body = JSON.parse(
+      fetchMock.mock.calls[0]?.[1]?.body as string,
+    ) as ResponsesPayload
+    expect(body.input).toEqual([
+      {
+        call_id: "call-1",
+        output: [{ text: "tool result", type: "input_text" }],
+        type: "function_call_output",
+      },
+      {
+        encrypted_content: "reasoning-cipher",
+        summary: [],
+        type: "reasoning",
+      },
+    ])
   })
 
   test("uses HTTP when websocket transport is requested without stream=true", async () => {
@@ -191,6 +481,160 @@ describe("createResponses", () => {
     expect("stream" in websocketPayload).toBe(false)
     expect("background" in websocketPayload).toBe(false)
     expect("service_tier" in websocketPayload).toBe(false)
+  })
+
+  test("compacts older tool output when websocket payload exceeds its byte budget", () => {
+    const payload: ResponsesPayload = {
+      input: [
+        {
+          arguments: "{}",
+          call_id: "call-large",
+          name: "inspect",
+          type: "function_call",
+        },
+        {
+          call_id: "call-large",
+          output: "x".repeat(20_000),
+          type: "function_call_output",
+        },
+        {
+          content: "Keep the latest request",
+          role: "user",
+          type: "message",
+        },
+      ],
+      model: "gpt-test",
+    }
+
+    const prepared = limitResponsesWebSocketPayload(payload, 2_000, 2_000)
+    const input = prepared.input as Array<Record<string, unknown>>
+
+    expect(input[0]?.role).toBe("developer")
+    expect(input[0]?.content).toContain(
+      "Gateway removed 1 oldest completed historical tool group",
+    )
+    expect(input[1]).toEqual({
+      content: "Keep the latest request",
+      role: "user",
+      type: "message",
+    })
+    expect(JSON.stringify(prepared).length).toBeLessThanOrEqual(2_000)
+  })
+
+  test("preserves the current tool chain while compacting completed history", () => {
+    const payload: ResponsesPayload = {
+      input: [
+        {
+          arguments: "{}",
+          call_id: "old-call",
+          name: "inspect",
+          type: "function_call",
+        },
+        {
+          call_id: "old-call",
+          output: "old".repeat(5_000),
+          type: "function_call_output",
+        },
+        {
+          content: "Current request",
+          role: "user",
+          type: "message",
+        },
+        {
+          arguments: "{}",
+          call_id: "current-call",
+          name: "inspect",
+          type: "function_call",
+        },
+        {
+          call_id: "current-call",
+          output: "current".repeat(50),
+          type: "function_call_output",
+        },
+      ],
+      model: "gpt-test",
+    }
+
+    const prepared = limitResponsesWebSocketPayload(payload, 2_000, 2_000)
+    const input = prepared.input as Array<Record<string, unknown>>
+
+    expect(input.some((item) => item.call_id === "old-call")).toBe(false)
+    expect(input.some((item) => item.call_id === "current-call")).toBe(true)
+    expect(
+      input.find(
+        (item) =>
+          item.type === "function_call_output"
+          && item.call_id === "current-call",
+      )?.output,
+    ).toBe("current".repeat(50))
+  })
+
+  test("removes only the oldest tool groups needed to reach the target", () => {
+    const payload: ResponsesPayload = {
+      input: [
+        {
+          arguments: "{}",
+          call_id: "oldest-call",
+          name: "inspect",
+          type: "function_call",
+        },
+        {
+          call_id: "oldest-call",
+          output: "a".repeat(1_100),
+          type: "function_call_output",
+        },
+        {
+          arguments: "{}",
+          call_id: "newer-call",
+          name: "inspect",
+          type: "function_call",
+        },
+        {
+          call_id: "newer-call",
+          output: "b".repeat(1_100),
+          type: "function_call_output",
+        },
+        {
+          arguments: "{}",
+          call_id: "newest-call",
+          name: "inspect",
+          type: "function_call",
+        },
+        {
+          call_id: "newest-call",
+          output: "c".repeat(1_100),
+          type: "function_call_output",
+        },
+        { content: "Current request", role: "user", type: "message" },
+      ],
+      model: "gpt-test",
+    }
+
+    const prepared = limitResponsesWebSocketPayload(payload, 3_000, 3_500)
+    const input = prepared.input as Array<Record<string, unknown>>
+
+    expect(input.some((item) => item.call_id === "oldest-call")).toBe(false)
+    expect(input.some((item) => item.call_id === "newer-call")).toBe(true)
+    expect(input.some((item) => item.call_id === "newest-call")).toBe(true)
+    expect(JSON.stringify(prepared).length).toBeLessThanOrEqual(3_000)
+  })
+
+  test("does not treat an orphaned tool output as a removable complete group", () => {
+    const payload: ResponsesPayload = {
+      input: [
+        {
+          call_id: "orphaned-call",
+          output: "x".repeat(5_000),
+          type: "custom_tool_call_output",
+        },
+        { content: "Current request", role: "user", type: "message" },
+      ],
+      model: "gpt-test",
+    }
+
+    expect(() => limitResponsesWebSocketPayload(payload, 2_000, 2_000)).toThrow(
+      "after removing all completed historical tool groups",
+    )
   })
 
   test("builds websocket URLs from the Copilot base URL", () => {
@@ -345,5 +789,22 @@ describe("createResponses", () => {
     expect(new Set([mainKey, subagentKey, otherModelKey]).size).toBe(3)
     expect(mainKey).toContain("gpt-test")
     expect(mainKey).toContain("request-1")
+  })
+
+  test("websocket pool key reuses a stable session across requests", () => {
+    const payload: ResponsesPayload = {
+      input: "hello",
+      model: "gpt-test",
+    }
+    const firstKey = buildResponsesWebSocketPoolKey(payload, {
+      requestId: "request-1",
+      sessionId: "session-1",
+    })
+    const nextKey = buildResponsesWebSocketPoolKey(payload, {
+      requestId: "request-2",
+      sessionId: "session-1",
+    })
+
+    expect(nextKey).toBe(firstKey)
   })
 })

@@ -112,6 +112,40 @@ const BUILTIN_PROVIDER_PRICING: Record<
         },
       ],
     },
+    "gpt-5.6-sol-fast": {
+      tiers: [
+        {
+          cacheCreationInput: 0.5,
+          cachedInput: 0.4,
+          input: 4,
+          maxInputTokens: 272_000,
+          output: 20,
+        },
+        {
+          cacheCreationInput: 1,
+          cachedInput: 0.8,
+          input: 8,
+          output: 30,
+        },
+      ],
+    },
+    "gpt-6-astra": {
+      tiers: [
+        {
+          cacheCreationInput: 1.25,
+          cachedInput: 0.1,
+          input: 1,
+          maxInputTokens: 272_000,
+          output: 5,
+        },
+        {
+          cacheCreationInput: 2.5,
+          cachedInput: 0.2,
+          input: 2,
+          output: 7.5,
+        },
+      ],
+    },
     "gpt-5.6-terra": {
       tiers: [
         {

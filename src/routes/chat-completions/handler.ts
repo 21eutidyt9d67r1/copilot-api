@@ -1,9 +1,11 @@
-import consola from "consola"
 import type { Context } from "hono"
 
 import { streamSSE, type SSEMessage } from "hono/streaming"
 
-import { resolveMappedModel } from "~/lib/config"
+import {
+  FORCED_COPILOT_MODEL,
+  FORCED_COPILOT_REASONING_EFFORT,
+} from "~/lib/forced-copilot-model"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { parseProviderModelAlias } from "~/lib/provider-model"
 import { state } from "~/lib/state"
@@ -27,12 +29,8 @@ const logger = createHandlerLogger("chat-completions-handler")
 export async function handleCompletion(c: Context) {
   let payload = await c.req.json<ChatCompletionsPayload>()
   const requestedModel = payload.model
-  payload.model = resolveMappedModel(payload.model)
-  if (payload.model !== requestedModel) {
-    consola.debug(
-      `Resolved model mapping: ${requestedModel} -> ${payload.model}`,
-    )
-  }
+  payload.model = FORCED_COPILOT_MODEL
+  payload.reasoning_effort = FORCED_COPILOT_REASONING_EFFORT
 
   const providerModelAlias = parseProviderModelAlias(payload.model)
   if (providerModelAlias) {
@@ -46,9 +44,9 @@ export async function handleCompletion(c: Context) {
   debugJson(logger, "Request payload:", payload)
 
   // Find the selected model
-  const selectedModel = state.models?.data.find(
-    (model) => model.id === payload.model,
-  )
+  const selectedModel =
+    state.models?.data.find((model) => model.id === payload.model)
+    ?? state.models?.data.find((model) => model.id === requestedModel)
 
   if (
     isNullish(payload.max_tokens)

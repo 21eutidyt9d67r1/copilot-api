@@ -8,6 +8,7 @@ import { resolveProviderConfig } from "~/lib/provider-resolver"
 import { state } from "~/lib/state"
 import type { Model } from "~/services/copilot/get-models"
 import { getModels as getCodexModels } from "~/services/codex/get-models"
+import { getLocalCodexModels } from "~/services/codex/get-local-models"
 import { forwardProviderModels } from "~/services/providers/provider-proxy"
 
 import { handleCodexModelsProxy, isCodexUserAgent } from "./codex-models"
@@ -158,6 +159,10 @@ async function getAggregatedModels(
 modelRoutes.get("/", async (c) => {
   try {
     if (isCodexUserAgent(c.req.header("user-agent"))) {
+      const localModels = await getLocalCodexModels(state.models?.data ?? [])
+      if (localModels) {
+        return c.json(localModels)
+      }
       return await handleCodexModelsProxy(c)
     }
 

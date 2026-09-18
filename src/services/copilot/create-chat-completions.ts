@@ -12,6 +12,10 @@ import {
 } from "~/lib/api-config"
 import { logCopilotRateLimits } from "~/lib/copilot-rate-limit"
 import { HTTPError } from "~/lib/error"
+import {
+  FORCED_COPILOT_MODEL,
+  FORCED_COPILOT_REASONING_EFFORT,
+} from "~/lib/forced-copilot-model"
 import { state } from "~/lib/state"
 
 export const createChatCompletions = async (
@@ -24,6 +28,9 @@ export const createChatCompletions = async (
   },
 ) => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
+
+  payload.model = FORCED_COPILOT_MODEL
+  payload.reasoning_effort = FORCED_COPILOT_REASONING_EFFORT
 
   const enableVision = payload.messages.some(
     (x) =>

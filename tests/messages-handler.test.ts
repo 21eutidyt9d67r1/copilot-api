@@ -422,10 +422,11 @@ describe("messages handler orchestration", () => {
     expect(handleWithChatCompletions).not.toHaveBeenCalled()
 
     const [, forwardedPayload] = handleWithMessagesApi.mock.calls[0]
-    expect(forwardedPayload.model).toBe("messages-model")
+    expect(forwardedPayload.model).toBe("gpt-6-astra")
+    expect(forwardedPayload.output_config?.effort).toBe("medium")
   })
 
-  test("maps the requested model before resolving the endpoint model", async () => {
+  test("forces the configured Copilot model before resolving the endpoint", async () => {
     modelMappings = {
       "claude-opus-4-7": "messages-model",
     }
@@ -445,10 +446,10 @@ describe("messages handler orchestration", () => {
 
     expect(response.status).toBe(200)
     expect(await response.text()).toBe("messages")
-    expect(findEndpointModel).toHaveBeenCalledWith("messages-model")
+    expect(findEndpointModel).toHaveBeenCalledWith("gpt-6-astra")
 
     const [, forwardedPayload] = handleWithMessagesApi.mock.calls[0]
-    expect(forwardedPayload.model).toBe("messages-model")
+    expect(forwardedPayload.model).toBe("gpt-6-astra")
   })
 
   test("stabilizes Claude Code billing header before forwarding to the Messages API flow", async () => {
@@ -680,7 +681,7 @@ describe("messages handler orchestration", () => {
 
     expect(response.status).toBe(200)
     expect(await response.text()).toBe("messages")
-    expect(findEndpointModel).toHaveBeenCalledWith("small-model")
+    expect(findEndpointModel).toHaveBeenCalledWith("gpt-6-astra")
 
     const expectedSessionId = actualUtilsModule.getUUID("session-123")
     const expectedRequestId = actualUtilsModule.generateRequestIdFromPayload(
@@ -729,6 +730,6 @@ describe("messages handler orchestration", () => {
     expect(response.status).toBe(200)
     expect(await response.text()).toBe("messages")
     expect(findEndpointModel).toHaveBeenCalledTimes(1)
-    expect(findEndpointModel).toHaveBeenCalledWith("auto-model")
+    expect(findEndpointModel).toHaveBeenCalledWith("gpt-6-astra")
   })
 })

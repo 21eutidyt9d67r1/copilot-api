@@ -1,19 +1,38 @@
 import consola from "consola"
 import { getProxyForUrl } from "proxy-from-env"
+import { randomUUID } from "node:crypto"
 import { WebSocket } from "undici"
 
 export interface PooledWebSocketRequest<TPayload> {
+  bindingKey?: string
   headers: Record<string, string>
   payload: TPayload
   poolKey: string
+  serializationKey?: string
+  signal?: AbortSignal
   url: string
 }
 
-export interface PooledWebSocketStreamOptions<TChunk> {
+export interface PooledWebSocketContext {
+  generationId: string
+}
+
+export interface PooledWebSocketStreamOptions<TPayload, TChunk> {
   createChunk: (data: string) => TChunk
-  idleTimeoutMs?: number
+  discardTerminalChunk?: (chunk: TChunk) => boolean
+  idleTimeoutMs?: number | null
+  maxLifetimeMs?: number | null
   isTerminalChunk: (chunk: TChunk) => boolean
+  onTerminalChunk?: (
+    chunk: TChunk,
+    payload: TPayload,
+    context: PooledWebSocketContext,
+  ) => Promise<void> | void
   openErrorMessage: string
+  preparePayload?: (
+    payload: TPayload,
+    context: PooledWebSocketContext,
+  ) => Promise<TPayload> | TPayload
   streamErrorMessage: string
   terminalChunkMissingMessage: string
   unavailableErrorMessage?: string
@@ -24,16 +43,23 @@ type WebSocketErrorEvent = Parameters<
 >[0]
 
 const DEFAULT_WEBSOCKET_IDLE_TIMEOUT_MS = 60_000
+const DEFAULT_WEBSOCKET_MAX_LIFETIME_MS = 55 * 60_000
 
 const websocketPool = new Map<string, PooledWebSocketEntry>()
+const websocketRequestQueues = new Map<string, Promise<void>>()
 const websocketActiveRequests = new Map<string, number>()
 
 interface PooledWebSocketEntry {
+  bindingKey?: string
   closed: boolean
+  createdAtMs: number
+  generationId: string
   idleTimer: ReturnType<typeof setTimeout> | null
   requestCount: number
   websocketPromise: Promise<InstanceType<typeof WebSocket>>
 }
+
+const websocketBindings = new Map<string, Set<PooledWebSocketEntry>>()
 
 interface PooledWebSocketRequestTarget {
   entry: PooledWebSocketEntry
@@ -54,52 +80,95 @@ export const createWebSocketUrl = (url: string): string => {
 
 export const createPooledWebSocketStream = <TPayload, TChunk>(
   request: PooledWebSocketRequest<TPayload>,
-  options: PooledWebSocketStreamOptions<TChunk>,
+  options: PooledWebSocketStreamOptions<TPayload, TChunk>,
 ): AsyncIterable<TChunk> => runPooledWebSocketRequest(request, options)
 
 const runPooledWebSocketRequest = async function* <TPayload, TChunk>(
   request: PooledWebSocketRequest<TPayload>,
-  options: PooledWebSocketStreamOptions<TChunk>,
+  options: PooledWebSocketStreamOptions<TPayload, TChunk>,
 ): AsyncIterable<TChunk> {
-  const { entry, pooled } = getPooledWebSocketRequestTarget(request, options)
-  const release = acquirePooledWebSocketEntry(
-    request.poolKey,
-    entry,
-    pooled,
-    options,
+  const releaseQueue = await acquireWebSocketRequestQueue(
+    request.serializationKey ?? request.poolKey,
   )
+  let targetEntry: PooledWebSocketEntry | null = null
+  let releaseEntry: (() => void) | null = null
 
   try {
+    const { entry, pooled } = getPooledWebSocketRequestTarget(request, options)
+    targetEntry = entry
+    releaseEntry = acquirePooledWebSocketEntry(
+      request.poolKey,
+      entry,
+      pooled,
+      options,
+    )
     const websocket = await getReadyPooledWebSocket(
       request.poolKey,
       entry,
       pooled,
       options,
     )
-    websocket.send(JSON.stringify(request.payload))
+    const context = { generationId: entry.generationId }
+    const payload =
+      options.preparePayload ?
+        await options.preparePayload(request.payload, context)
+      : request.payload
+    websocket.send(JSON.stringify(payload))
 
-    for await (const data of createWebSocketMessageStream(websocket, options)) {
+    for await (const data of createWebSocketMessageStream(
+      websocket,
+      options,
+      request.signal,
+    )) {
       const chunk = options.createChunk(data)
-      yield chunk
-
       if (options.isTerminalChunk(chunk)) {
+        if (options.discardTerminalChunk?.(chunk)) {
+          removePooledWebSocketEntry(request.poolKey, entry)
+        }
+        await options.onTerminalChunk?.(chunk, payload, context)
+        yield chunk
         return
       }
+
+      yield chunk
     }
 
     removePooledWebSocketEntry(request.poolKey, entry)
     throw new Error(options.terminalChunkMissingMessage)
   } catch (error) {
-    removePooledWebSocketEntry(request.poolKey, entry)
+    if (targetEntry) {
+      removePooledWebSocketEntry(request.poolKey, targetEntry)
+    }
     throw toError(error)
   } finally {
-    release()
+    releaseEntry?.()
+    releaseQueue()
+  }
+}
+
+const acquireWebSocketRequestQueue = async (
+  key: string,
+): Promise<() => void> => {
+  const previous = websocketRequestQueues.get(key) ?? Promise.resolve()
+  let releaseCurrent: () => void = () => {}
+  const current = new Promise<void>((resolve) => {
+    releaseCurrent = resolve
+  })
+  const tail = previous.then(() => current)
+  websocketRequestQueues.set(key, tail)
+  await previous
+
+  return () => {
+    releaseCurrent()
+    if (websocketRequestQueues.get(key) === tail) {
+      websocketRequestQueues.delete(key)
+    }
   }
 }
 
 const getPooledWebSocketRequestTarget = <TPayload, TChunk>(
   request: PooledWebSocketRequest<TPayload>,
-  options: PooledWebSocketStreamOptions<TChunk>,
+  options: PooledWebSocketStreamOptions<TPayload, TChunk>,
 ): PooledWebSocketRequestTarget => {
   if (getPooledWebSocketActiveRequestCount(request.poolKey) > 0) {
     return {
@@ -110,11 +179,16 @@ const getPooledWebSocketRequestTarget = <TPayload, TChunk>(
 
   const existing = websocketPool.get(request.poolKey)
   if (existing && !existing.closed) {
-    consola.debug("websocket from pool")
-    clearPooledWebSocketIdleTimer(existing)
-    return {
-      entry: existing,
-      pooled: true,
+    if (isPooledWebSocketExpired(existing, options)) {
+      consola.debug("rotating websocket before maximum upstream lifetime")
+      removePooledWebSocketEntry(request.poolKey, existing)
+    } else {
+      consola.debug("websocket from pool")
+      clearPooledWebSocketIdleTimer(existing)
+      return {
+        entry: existing,
+        pooled: true,
+      }
     }
   }
 
@@ -128,10 +202,13 @@ const getPooledWebSocketRequestTarget = <TPayload, TChunk>(
 
 const createPooledWebSocketEntry = <TPayload, TChunk>(
   request: PooledWebSocketRequest<TPayload>,
-  options: PooledWebSocketStreamOptions<TChunk>,
+  options: PooledWebSocketStreamOptions<TPayload, TChunk>,
 ): PooledWebSocketEntry => {
   const entry: PooledWebSocketEntry = {
+    bindingKey: request.bindingKey,
     closed: false,
+    createdAtMs: Date.now(),
+    generationId: randomUUID(),
     idleTimer: null,
     requestCount: 0,
     websocketPromise: openWebSocket({
@@ -139,6 +216,12 @@ const createPooledWebSocketEntry = <TPayload, TChunk>(
       openErrorMessage: options.openErrorMessage,
       url: request.url,
     }),
+  }
+  if (entry.bindingKey) {
+    const entries =
+      websocketBindings.get(entry.bindingKey) ?? new Set<PooledWebSocketEntry>()
+    entries.add(entry)
+    websocketBindings.set(entry.bindingKey, entries)
   }
 
   entry.websocketPromise
@@ -157,11 +240,25 @@ const createPooledWebSocketEntry = <TPayload, TChunk>(
   return entry
 }
 
-const acquirePooledWebSocketEntry = <TChunk>(
+const isPooledWebSocketExpired = <TPayload, TChunk>(
+  entry: PooledWebSocketEntry,
+  options: PooledWebSocketStreamOptions<TPayload, TChunk>,
+): boolean => {
+  if (options.maxLifetimeMs === null) {
+    return false
+  }
+
+  return (
+    Date.now() - entry.createdAtMs
+    >= (options.maxLifetimeMs ?? DEFAULT_WEBSOCKET_MAX_LIFETIME_MS)
+  )
+}
+
+const acquirePooledWebSocketEntry = <TPayload, TChunk>(
   poolKey: string,
   entry: PooledWebSocketEntry,
   pooled: boolean,
-  options: PooledWebSocketStreamOptions<TChunk>,
+  options: PooledWebSocketStreamOptions<TPayload, TChunk>,
 ): (() => void) => {
   clearPooledWebSocketIdleTimer(entry)
   incrementPooledWebSocketActiveRequestCount(poolKey)
@@ -217,12 +314,15 @@ const getReadyPooledWebSocket = async (
   return websocket
 }
 
-const schedulePooledWebSocketIdleClose = <TChunk>(
+const schedulePooledWebSocketIdleClose = <TPayload, TChunk>(
   poolKey: string,
   entry: PooledWebSocketEntry,
-  options: PooledWebSocketStreamOptions<TChunk>,
+  options: PooledWebSocketStreamOptions<TPayload, TChunk>,
 ): void => {
   clearPooledWebSocketIdleTimer(entry)
+  if (options.idleTimeoutMs === null) {
+    return
+  }
   entry.idleTimer = setTimeout(() => {
     removePooledWebSocketEntry(poolKey, entry)
   }, options.idleTimeoutMs ?? DEFAULT_WEBSOCKET_IDLE_TIMEOUT_MS)
@@ -269,8 +369,33 @@ const removePooledWebSocketEntry = (
   }
 
   entry.closed = true
+  if (entry.bindingKey) {
+    const entries = websocketBindings.get(entry.bindingKey)
+    entries?.delete(entry)
+    if (entries?.size === 0) {
+      websocketBindings.delete(entry.bindingKey)
+    }
+  }
   clearPooledWebSocketIdleTimer(entry)
   entry.websocketPromise.then(closeWebSocket).catch(() => {})
+}
+
+export const closePooledWebSocketBinding = (bindingKey: string): void => {
+  const entries = [...(websocketBindings.get(bindingKey) ?? [])]
+  for (const entry of entries) {
+    for (const [poolKey, pooledEntry] of websocketPool) {
+      if (pooledEntry === entry) {
+        removePooledWebSocketEntry(poolKey, entry)
+        break
+      }
+    }
+    if (!entry.closed) {
+      entry.closed = true
+      clearPooledWebSocketIdleTimer(entry)
+      entry.websocketPromise.then(closeWebSocket).catch(() => {})
+    }
+  }
+  websocketBindings.delete(bindingKey)
 }
 
 const unrefTimer = (timer: ReturnType<typeof setTimeout>): void => {
@@ -329,9 +454,10 @@ const openWebSocket = async ({
     websocket.addEventListener("error", onError)
   })
 
-const createWebSocketMessageStream = async function* <TChunk>(
+const createWebSocketMessageStream = async function* <TPayload, TChunk>(
   websocket: InstanceType<typeof WebSocket>,
-  options: PooledWebSocketStreamOptions<TChunk>,
+  options: PooledWebSocketStreamOptions<TPayload, TChunk>,
+  signal?: AbortSignal,
 ): AsyncIterable<string> {
   const queue: Array<Promise<string>> = []
   let closed = false
@@ -359,12 +485,20 @@ const createWebSocketMessageStream = async function* <TChunk>(
     error = createWebSocketError(options.streamErrorMessage, event)
     wake()
   }
+  const onAbort = () => {
+    error = new Error("Responses request aborted")
+    wake()
+  }
 
   websocket.addEventListener("message", onMessage)
   websocket.addEventListener("close", onClose)
   websocket.addEventListener("error", onError)
+  signal?.addEventListener("abort", onAbort, { once: true })
 
   try {
+    if (signal?.aborted) {
+      onAbort()
+    }
     while (true) {
       const item = queue.shift()
       if (item) {
@@ -388,6 +522,7 @@ const createWebSocketMessageStream = async function* <TChunk>(
     websocket.removeEventListener("message", onMessage)
     websocket.removeEventListener("close", onClose)
     websocket.removeEventListener("error", onError)
+    signal?.removeEventListener("abort", onAbort)
   }
 }
 
