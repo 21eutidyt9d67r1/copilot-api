@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -158,6 +158,45 @@ describe("local CLI credential compatibility", () => {
 })
 
 describe("credential store atomic writes", () => {
+  for (const code of ["EPERM", "EACCES"]) {
+    test.skipIf(process.platform !== "win32")(
+      `retries transient Windows lock reads (${code})`,
+      async () => {
+        const { codexCredentialPath } = useTempCredentialPaths()
+        const lockPath = `${codexCredentialPath}.lock`
+        fs.writeFileSync(
+          lockPath,
+          JSON.stringify({
+            pid: process.pid,
+            createdAt: Date.now(),
+            owner: "test-writer",
+          }),
+        )
+        const readSpy = spyOn(fs.promises, "readFile").mockRejectedValueOnce(
+          Object.assign(new Error("transient lock sharing violation"), {
+            code,
+          }),
+        )
+        const timer = setTimeout(() => fs.unlinkSync(lockPath), 25)
+        try {
+          await writeCodexCredentials({
+            accountId: "retry-account",
+            accessToken: "test-access",
+            refreshToken: "test-refresh",
+            expiresAt: 123,
+          })
+          expect((await readCodexCredentials())?.accountId).toBe(
+            "retry-account",
+          )
+          expect(fs.existsSync(lockPath)).toBe(false)
+        } finally {
+          clearTimeout(timer)
+          readSpy.mockRestore()
+        }
+      },
+    )
+  }
+
   test("writes GitHub and Codex credentials with protected permissions", async () => {
     const { githubTokenPath, codexCredentialPath } = useTempCredentialPaths()
     const credentials = {

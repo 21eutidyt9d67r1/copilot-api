@@ -122,7 +122,7 @@ async function removeStaleCodexCredentialLock(lockPath: string): Promise<void> {
     content = lockContent
     modifiedAt = stats.mtimeMs
   } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") {
+    if (isRetryableCodexLockReadError(error)) {
       return
     }
     throw error
@@ -143,11 +143,22 @@ async function removeStaleCodexCredentialLock(lockPath: string): Promise<void> {
     }
     await fs.unlink(lockPath)
   } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") {
+    if (isRetryableCodexLockReadError(error)) {
       return
     }
     throw error
   }
+}
+
+function isRetryableCodexLockReadError(error: unknown): boolean {
+  // An active writer can briefly deny reads while closing/removing its lock
+  // on Windows. Leave the lock intact and retry within the acquisition deadline.
+  return (
+    isNodeError(error)
+    && (error.code === "ENOENT"
+      || (process.platform === "win32"
+        && (error.code === "EPERM" || error.code === "EACCES")))
+  )
 }
 
 async function acquireCodexCredentialLock(
