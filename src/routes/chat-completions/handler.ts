@@ -1,14 +1,17 @@
 import type { Context } from "hono"
 
 import { streamSSE, type SSEMessage } from "hono/streaming"
+import { resolveMappedModel } from "~/lib/config"
 
 import {
   FORCED_COPILOT_MODEL,
   FORCED_COPILOT_REASONING_EFFORT,
+  isForcedCopilotModelEnabled,
 } from "~/lib/forced-copilot-model"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
-import { parseProviderModelAlias } from "~/lib/provider-model"
-import { state } from "~/lib/state"
+import { findEndpointModel } from "~/lib/models"
+import { writeSSEIfConnected } from "~/lib/sse"
+import { resolveConfiguredProviderModelAlias } from "~/lib/provider-resolver"
 import {
   createCopilotTokenUsageRecorder,
   normalizeOpenAIUsage,
@@ -17,22 +20,27 @@ import {
 } from "~/lib/token-usage"
 import { generateRequestIdFromPayload, getUUID, isNullish } from "~/lib/utils"
 import { handleProviderChatCompletionsForProvider } from "~/routes/provider/chat-completions/handler"
-import {
-  createChatCompletions,
-  type ChatCompletionChunk,
-  type ChatCompletionResponse,
-  type ChatCompletionsPayload,
-} from "~/services/copilot/create-chat-completions"
+import type {
+  ChatCompletionChunk,
+  ChatCompletionResponse,
+  ChatCompletionsPayload,
+} from "~/lib/types/chat-completions"
+import { createChatCompletions } from "~/services/copilot/create-chat-completions"
 
 const logger = createHandlerLogger("chat-completions-handler")
 
 export async function handleCompletion(c: Context) {
   let payload = await c.req.json<ChatCompletionsPayload>()
   const requestedModel = payload.model
-  payload.model = FORCED_COPILOT_MODEL
-  payload.reasoning_effort = FORCED_COPILOT_REASONING_EFFORT
+  payload.model = resolveMappedModel(payload.model)
+  if (isForcedCopilotModelEnabled()) {
+    payload.model = FORCED_COPILOT_MODEL
+    payload.reasoning_effort = FORCED_COPILOT_REASONING_EFFORT
+  }
 
-  const providerModelAlias = parseProviderModelAlias(payload.model)
+  const providerModelAlias = await resolveConfiguredProviderModelAlias(
+    payload.model,
+  )
   if (providerModelAlias) {
     payload.model = providerModelAlias.model
     return await handleProviderChatCompletionsForProvider(c, {
@@ -43,10 +51,10 @@ export async function handleCompletion(c: Context) {
 
   debugJson(logger, "Request payload:", payload)
 
-  // Find the selected model
   const selectedModel =
-    state.models?.data.find((model) => model.id === payload.model)
-    ?? state.models?.data.find((model) => model.id === requestedModel)
+    findEndpointModel(payload.model) ?? findEndpointModel(requestedModel)
+  if (!isForcedCopilotModelEnabled())
+    payload.model = selectedModel?.id ?? payload.model
 
   if (
     isNullish(payload.max_tokens)
@@ -79,6 +87,7 @@ export async function handleCompletion(c: Context) {
   })
 
   const response = await createChatCompletions(payload, {
+    clientSignal: c.req.raw.signal,
     requestId,
     sessionId,
   })
@@ -109,7 +118,7 @@ export async function handleCompletion(c: Context) {
           ),
         }
       }
-      await stream.writeSSE(chunk as SSEMessage)
+      await writeSSEIfConnected(stream, chunk as SSEMessage)
     }
 
     recordUsage(usage)

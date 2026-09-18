@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { Hono } from "hono"
 
-import type { ResolvedProviderConfig } from "../src/lib/config"
+import type { ResolvedProviderConfig } from "~/lib/config"
+import { MultipartBodyTooLargeError } from "~/routes/images/temp-form-data"
 
-const actualConfigModule = await import("../src/lib/config")
-const actualTokenModule = await import("../src/lib/token")
+const actualConfigModule = await import("~/lib/config")
+const actualTokenModule = await import("~/lib/token")
 
 let codexProviderConfig: ResolvedProviderConfig | null = null
 let openrouterProviderConfig: ResolvedProviderConfig | null = null
+let modelMappings: Record<string, string> = {}
 
 await mock.module("~/lib/config", () => ({
   ...actualConfigModule,
@@ -21,6 +23,7 @@ await mock.module("~/lib/config", () => ({
     if (provider === "openrouter") return openrouterProviderConfig
     return null
   },
+  resolveMappedModel: (model: string) => modelMappings[model] ?? model,
 }))
 
 await mock.module("~/lib/token", () => ({
@@ -28,19 +31,22 @@ await mock.module("~/lib/token", () => ({
   setupCodexToken: async () => {},
 }))
 
-const { state } = await import("../src/lib/state")
+const { state } = await import("~/lib/state")
 const { forwardCodexImages, resolveCodexImagesUrl } = await import(
-  "../src/services/codex/images"
+  "~/services/codex/images"
 )
-const { imageRouteDependencies, imageRoutes } = await import(
-  "../src/routes/images/route"
-)
-const { providerImageRoutes } = await import(
-  "../src/routes/provider/images/route"
-)
-const { server } = await import("../src/server")
+const { imageEditsRouteDependencies, imageRouteDependencies, imageRoutes } =
+  await import("~/routes/images/route")
+const { providerImageRoutes } = await import("~/routes/provider/images/route")
+const { server } = await import("~/server")
 
 const originalDebugJsonAsync = imageRouteDependencies.debugJsonAsync
+const originalResolveMappedModel = imageRouteDependencies.resolveMappedModel
+const originalResolveProviderConfig =
+  imageRouteDependencies.resolveProviderConfig
+const originalStageMultipartBodyToDisk =
+  imageEditsRouteDependencies.stageMultipartBodyToDisk
+let stagedCleanupTasks: Array<() => Promise<void>> = []
 let debugValues: Array<unknown> = []
 const debugJsonAsyncMock = mock(
   async (
@@ -98,6 +104,7 @@ beforeEach(() => {
     name: "openrouter",
     type: "openai-compatible",
   }
+  modelMappings = {}
   state.codexAccessToken = "codex-access-token"
   state.codexAccountId = "account-123"
   state.verbose = false
@@ -105,17 +112,39 @@ beforeEach(() => {
   debugJsonAsyncMock.mockClear()
   debugValues = []
   imageRouteDependencies.debugJsonAsync = debugJsonAsyncMock
+  imageRouteDependencies.resolveMappedModel = (model) =>
+    modelMappings[model] ?? model
+  imageRouteDependencies.resolveProviderConfig = (provider) =>
+    Promise.resolve(
+      provider === "codex" ? codexProviderConfig
+      : provider === "openrouter" ? openrouterProviderConfig
+      : null,
+    )
+  stagedCleanupTasks = []
+  imageEditsRouteDependencies.stageMultipartBodyToDisk = async (
+    body,
+    contentType,
+  ) => {
+    const staged = await originalStageMultipartBodyToDisk(body, contentType)
+    stagedCleanupTasks.push(staged.cleanup)
+    return staged
+  }
   ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
     fetchMock as unknown as typeof fetch
 })
 
-afterEach(() => {
+afterEach(async () => {
+  await Promise.all(stagedCleanupTasks.map((cleanup) => cleanup()))
   ;(globalThis as unknown as { fetch: typeof fetch }).fetch = originalFetch
   state.codexAccessToken = undefined
   state.codexAccountId = undefined
   state.verbose = false
   openrouterProviderConfig = null
   imageRouteDependencies.debugJsonAsync = originalDebugJsonAsync
+  imageRouteDependencies.resolveMappedModel = originalResolveMappedModel
+  imageRouteDependencies.resolveProviderConfig = originalResolveProviderConfig
+  imageEditsRouteDependencies.stageMultipartBodyToDisk =
+    originalStageMultipartBodyToDisk
 })
 
 describe("Codex images URL", () => {
@@ -189,6 +218,88 @@ describe("Codex images forwarding", () => {
     expect(await new Response(init?.body).json()).toEqual(payload)
   })
 
+  test("rewrites a mapped JSON generation model before forwarding to Codex", async () => {
+    modelMappings = {
+      "image-model": "gpt-image-2",
+    }
+
+    const response = await createApp().request("/v1/images/generations", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "image-model",
+        prompt: "mapped Codex image",
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const [url, init] = fetchMock.mock.calls[0] ?? []
+    expect(url).toBe("https://chatgpt.com/backend-api/codex/images/generations")
+    expect(await new Response(init?.body).json()).toEqual({
+      model: "gpt-image-2",
+      prompt: "mapped Codex image",
+    })
+  })
+
+  test("routes a mapped JSON generation model to its configured provider", async () => {
+    codexProviderConfig = null
+    modelMappings = {
+      "image-model": "openrouter/black-forest-labs/flux-1.1-pro",
+    }
+
+    const response = await createApp().request(
+      "/v1/images/generations?output=base64",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "image-model",
+          prompt: "mapped provider image",
+        }),
+      },
+    )
+
+    expect(response.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] ?? []
+    expect(url).toBe(
+      "https://openrouter.example/v1/images/generations?output=base64",
+    )
+    const headers = new Headers(init?.headers)
+    expect(headers.get("authorization")).toBe("Bearer openrouter-key")
+    expect(headers.has("chatgpt-account-id")).toBe(false)
+    expect(await new Response(init?.body).json()).toEqual({
+      model: "black-forest-labs/flux-1.1-pro",
+      prompt: "mapped provider image",
+    })
+  })
+
+  test("forwards the original model to Codex when the mapped provider is unavailable", async () => {
+    openrouterProviderConfig = null
+    modelMappings = {
+      "image-model": "openrouter/black-forest-labs/flux-1.1-pro",
+    }
+
+    const response = await createApp().request("/v1/images/generations", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "image-model",
+        prompt: "fallback to original model",
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const [url, init] = fetchMock.mock.calls[0] ?? []
+    expect(url).toBe("https://chatgpt.com/backend-api/codex/images/generations")
+    const headers = new Headers(init?.headers)
+    expect(headers.get("authorization")).toBe("Bearer codex-access-token")
+    expect(await new Response(init?.body).json()).toEqual({
+      model: "image-model",
+      prompt: "fallback to original model",
+    })
+  })
+
   test("preserves multipart fields and file bytes for image edits", async () => {
     state.verbose = true
     const formData = new FormData()
@@ -232,6 +343,229 @@ describe("Codex images forwarding", () => {
     expect(image.type).toBe("image/png")
     expect(await image.text()).toBe("source-image-bytes")
     expect(debugJsonAsyncMock).not.toHaveBeenCalled()
+  })
+
+  test("routes a mapped multipart edit model to its configured provider", async () => {
+    modelMappings = {
+      "edit-model": "openrouter/black-forest-labs/flux-kontext-pro",
+    }
+    const formData = new FormData()
+    formData.set("model", "edit-model")
+    formData.set("prompt", "mapped provider edit")
+    formData.set(
+      "image",
+      new Blob(["mapped-source-image"], { type: "image/png" }),
+      "mapped-source.png",
+    )
+
+    const response = await createApp().request("/v1/images/edits", {
+      method: "POST",
+      body: formData,
+    })
+
+    expect(response.status).toBe(200)
+    const [url, init] = fetchMock.mock.calls[0] ?? []
+    expect(url).toBe("https://openrouter.example/v1/images/edits")
+    const headers = new Headers(init?.headers)
+    expect(headers.get("authorization")).toBe("Bearer openrouter-key")
+    expect(headers.get("content-type")).toStartWith(
+      "multipart/form-data; boundary=",
+    )
+
+    const forwardedFormData = await new Response(init?.body, {
+      headers,
+    }).formData()
+    expect(forwardedFormData.get("model")).toBe(
+      "black-forest-labs/flux-kontext-pro",
+    )
+    expect(forwardedFormData.get("prompt")).toBe("mapped provider edit")
+    const image = forwardedFormData.get("image")
+    expect(image).not.toBeNull()
+    expect(typeof image).not.toBe("string")
+    if (image === null || typeof image === "string") {
+      throw new Error("Expected the forwarded image to be a file")
+    }
+    expect(image.name).toBe("mapped-source.png")
+    expect(image.type).toBe("image/png")
+    expect(await image.text()).toBe("mapped-source-image")
+  })
+
+  test("forwards a multipart edit without a model field to Codex", async () => {
+    const formData = new FormData()
+    formData.set("prompt", "no model field")
+    formData.set(
+      "image",
+      new Blob(["raw-image-bytes"], { type: "image/png" }),
+      "raw.png",
+    )
+
+    const response = await createApp().request("/v1/images/edits", {
+      method: "POST",
+      body: formData,
+    })
+
+    expect(response.status).toBe(200)
+    const [url, init] = fetchMock.mock.calls[0] ?? []
+    expect(url).toBe("https://chatgpt.com/backend-api/codex/images/edits")
+
+    const headers = new Headers(init?.headers)
+    const forwardedFormData = await new Response(init?.body, {
+      headers,
+    }).formData()
+    expect(forwardedFormData.get("prompt")).toBe("no model field")
+    const image = forwardedFormData.get("image")
+    if (image === null || typeof image === "string") {
+      throw new Error("Expected the forwarded image to be a file")
+    }
+    expect(image.name).toBe("raw.png")
+    expect(await image.text()).toBe("raw-image-bytes")
+  })
+
+  test("rejects a malformed multipart edit body without forwarding", async () => {
+    const response = await createApp().request("/v1/images/edits", {
+      method: "POST",
+      headers: { "content-type": "multipart/form-data; boundary=broken" },
+      body: "this is not multipart",
+    })
+
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({
+      error: {
+        message: "Invalid multipart form data body",
+        type: "invalid_request_error",
+      },
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test("streams a non-multipart edit body to Codex unchanged", async () => {
+    const response = await createApp().request("/v1/images/edits", {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: "raw-bytes",
+    })
+
+    expect(response.status).toBe(200)
+    const [url, init] = fetchMock.mock.calls[0] ?? []
+    expect(url).toBe("https://chatgpt.com/backend-api/codex/images/edits")
+    expect(await new Response(init?.body).text()).toBe("raw-bytes")
+  })
+
+  test("forwards a non-JSON generation body as-is to Codex", async () => {
+    const response = await createApp().request("/v1/images/generations", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "not-json",
+    })
+
+    expect(response.status).toBe(200)
+    const [url, init] = fetchMock.mock.calls[0] ?? []
+    expect(url).toBe("https://chatgpt.com/backend-api/codex/images/generations")
+    expect(await new Response(init?.body).text()).toBe("not-json")
+  })
+
+  test("preserves non-UTF8 generation bytes when forwarding unchanged", async () => {
+    const body = new Uint8Array([0xff, 0x00, 0x7b, 0x7d])
+
+    const response = await createApp().request("/v1/images/generations", {
+      method: "POST",
+      body,
+    })
+
+    expect(response.status).toBe(200)
+    const [, init] = fetchMock.mock.calls[0] ?? []
+    const headers = new Headers(init?.headers)
+    expect(headers.get("content-type")).toBe("application/json")
+    expect(
+      new Uint8Array(await new Response(init?.body).arrayBuffer()),
+    ).toEqual(body)
+  })
+
+  test("does not rewrite JSON-shaped generation bodies with invalid UTF-8", async () => {
+    modelMappings = {
+      "image-model": "gpt-image-2",
+    }
+    const encoder = new TextEncoder()
+    const body = new Uint8Array([
+      ...encoder.encode('{"model":"image-model","prompt":"'),
+      0xff,
+      ...encoder.encode('"}'),
+    ])
+
+    const response = await createApp().request("/v1/images/generations", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    })
+
+    expect(response.status).toBe(200)
+    const [, init] = fetchMock.mock.calls[0] ?? []
+    expect(
+      new Uint8Array(await new Response(init?.body).arrayBuffer()),
+    ).toEqual(body)
+  })
+
+  test("keeps the JSON default when rebuilding a headerless generation", async () => {
+    const body = new TextEncoder().encode(
+      JSON.stringify({ model: "gpt-image-2", prompt: "headerless JSON" }),
+    )
+
+    const response = await createApp().request("/v1/images/generations", {
+      method: "POST",
+      body,
+    })
+
+    expect(response.status).toBe(200)
+    const [, init] = fetchMock.mock.calls[0] ?? []
+    const headers = new Headers(init?.headers)
+    expect(headers.get("content-type")).toBe("application/json")
+    expect(await new Response(init?.body).json()).toEqual({
+      model: "gpt-image-2",
+      prompt: "headerless JSON",
+    })
+  })
+
+  test("returns 413 when multipart staging exceeds its limits", async () => {
+    imageEditsRouteDependencies.stageMultipartBodyToDisk = () =>
+      Promise.reject(new MultipartBodyTooLargeError())
+    const formData = new FormData()
+    formData.set("image", new Blob(["image-bytes"]), "image.png")
+
+    const response = await createApp().request("/v1/images/edits", {
+      method: "POST",
+      body: formData,
+    })
+
+    expect(response.status).toBe(413)
+    expect(await response.json()).toEqual({
+      error: {
+        message:
+          "Multipart form data body exceeds the configured upload limits",
+        type: "invalid_request_error",
+      },
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test("reports temporary storage failures as server errors", async () => {
+    imageEditsRouteDependencies.stageMultipartBodyToDisk = () =>
+      Promise.reject(new Error("temporary storage unavailable"))
+    const formData = new FormData()
+    formData.set("image", new Blob(["image-bytes"]), "image.png")
+
+    const response = await createApp().request("/v1/images/edits", {
+      method: "POST",
+      body: formData,
+    })
+
+    expect(response.status).toBe(500)
+    expect(await response.json()).toEqual({
+      error: {
+        message: "temporary storage unavailable",
+        type: "error",
+      },
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   test("adds JSON defaults when request headers are absent", async () => {

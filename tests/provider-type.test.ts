@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import {
   resolveEffectiveProviderType,
   type ResolvedProviderConfig,
-} from "../src/lib/config"
+} from "~/lib/config"
 
 const createProviderConfig = (
   overrides: Partial<ResolvedProviderConfig> = {},
@@ -31,6 +31,21 @@ describe("effective provider type", () => {
   test("uses OpenAI Responses for OpenCode Go GPT models", () => {
     expect(
       resolveEffectiveProviderType(createProviderConfig(), "gpt-5.6-luna"),
+    ).toBe("openai-responses")
+  })
+
+  test("uses OpenAI Responses for OpenCode Go Grok models", () => {
+    expect(
+      resolveEffectiveProviderType(createProviderConfig(), "grok-code-fast-1"),
+    ).toBe("openai-responses")
+  })
+
+  test("uses OpenAI Responses for OpenCode Go Muse Spark models", () => {
+    expect(
+      resolveEffectiveProviderType(
+        createProviderConfig(),
+        "muse-spark-1.2-contributor",
+      ),
     ).toBe("openai-responses")
   })
 

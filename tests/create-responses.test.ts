@@ -1,18 +1,15 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 
-import type {
-  ResponsesPayload,
-  ResponsesResult,
-} from "../src/services/copilot/create-responses"
+import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
 
 import {
   copilotHeaders,
   copilotWebSocketHeaders,
   prepareForCompact,
   prepareInteractionHeaders,
-} from "../src/lib/api-config"
-import { COMPACT_REQUEST } from "../src/lib/compact"
-import { state } from "../src/lib/state"
+} from "~/lib/api-config"
+import { COMPACT_REQUEST } from "~/lib/compact"
+import { state } from "~/lib/state"
 import {
   buildResponsesWebSocketPoolKey,
   buildResponsesWebSocketPayload,
@@ -401,7 +398,7 @@ describe("createResponses", () => {
         input: [
           {
             call_id: "call-1",
-            encrypted_content: "unstable-output-cipher",
+            ...{ encrypted_content: "unstable-output-cipher" },
             output: [
               {
                 encrypted_content: "nested-output-cipher",
@@ -459,6 +456,45 @@ describe("createResponses", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(response).toEqual(createResponsesResult("gpt-test"))
+  })
+
+  test("keeps cache-relevant HTTP payloads deterministic", async () => {
+    const payload: ResponsesPayload = {
+      input: [
+        { role: "user", content: "hello" },
+        {
+          encrypted_content: "encrypted-reasoning",
+          id: "reasoning-1",
+          summary: [],
+          type: "reasoning",
+        },
+      ],
+      instructions: "stable instructions",
+      model: "gpt-test",
+      prompt_cache_key: "stable-cache-key",
+      stream: false,
+    }
+
+    await createResponses(structuredClone(payload), {
+      initiator: "user",
+      requestId: "request-1",
+      vision: false,
+    })
+    await createResponses(structuredClone(payload), {
+      initiator: "user",
+      requestId: "request-1",
+      vision: false,
+    })
+
+    expect(fetchMock.mock.calls[0]?.[1]?.body).toBe(
+      fetchMock.mock.calls[1]?.[1]?.body,
+    )
+    expect(fetchMock.mock.calls[0]?.[1]?.body).toContain(
+      '"prompt_cache_key":"stable-cache-key"',
+    )
+    expect(fetchMock.mock.calls[0]?.[1]?.body).toContain(
+      '"encrypted_content":"encrypted-reasoning"',
+    )
   })
 
   test("builds the first websocket frame as response.create", () => {

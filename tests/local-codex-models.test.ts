@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { CodexModel } from "~/routes/models/codex-models-types"
-import type { Model } from "~/services/copilot/get-models"
+import type { Model } from "~/lib/types/models"
 import {
   addForcedModel,
   buildCopilotCodexModels,

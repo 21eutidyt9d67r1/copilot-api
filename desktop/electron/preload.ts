@@ -7,12 +7,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   checkSavedToken: () => ipcRenderer.invoke('auth:check-saved'),
   configureProvider: (input: unknown) =>
     ipcRenderer.invoke('auth:configure-provider', input),
-  startCodexLogin: (callbackUrlOrCode?: string) =>
-    ipcRenderer.invoke('auth:start-codex-login', callbackUrlOrCode),
+  getCodexAccounts: () => ipcRenderer.invoke('auth:get-codex-accounts'),
+  switchCodexAccount: (accountId: string) =>
+    ipcRenderer.invoke('auth:switch-codex-account', accountId),
+  removeCodexAccount: (accountId: string) =>
+    ipcRenderer.invoke('auth:remove-codex-account', accountId),
+  startCodexLogin: (input?: unknown) =>
+    ipcRenderer.invoke('auth:start-codex-login', input),
   logout: () => ipcRenderer.invoke('auth:logout'),
 
-  startServer: (port: number, authMode?: string) =>
-    ipcRenderer.invoke('server:start', port, authMode),
+  startServer: (port: number, authMode?: string, host?: string) =>
+    ipcRenderer.invoke('server:start', port, authMode, host),
   stopServer: () => ipcRenderer.invoke('server:stop'),
   getServerStatus: () => ipcRenderer.invoke('server:get-status'),
 
@@ -39,6 +44,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
       pageSize,
     ),
   getServerAuthInfo: () => ipcRenderer.invoke('server:get-auth-info'),
+  getServerKeys: () => ipcRenderer.invoke('auth:get-server-keys'),
+  saveServerKeys: (keys: unknown) =>
+    ipcRenderer.invoke('auth:save-server-keys', keys),
   getLogs: () => ipcRenderer.invoke('server:get-logs'),
 
   onAuthSuccess: (callback: (result: unknown) => void) => {

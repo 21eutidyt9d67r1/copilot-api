@@ -3,44 +3,63 @@ import type { Context } from "hono"
 import { streamSSE } from "hono/streaming"
 
 import { isResponsesApiWebSearchEnabled as isConfiguredResponsesApiWebSearchEnabled } from "~/lib/config"
+import { resolveMappedModel } from "~/lib/config"
 import { COMPACT_REQUEST } from "~/lib/compact"
 import {
   FORCED_COPILOT_MODEL,
   FORCED_COPILOT_REASONING_EFFORT,
+  isForcedCopilotModelEnabled,
 } from "~/lib/forced-copilot-model"
 import { createHandlerLogger, debugJson, debugJsonTail } from "~/lib/logger"
-import { parseProviderModelAlias } from "~/lib/provider-model"
-import { handleProviderResponsesForProvider } from "~/routes/provider/responses/handler"
-import { state } from "~/lib/state"
+import { findEndpointModel } from "~/lib/models"
+import { resolveConfiguredProviderModelAlias } from "~/lib/provider-resolver"
+import { writeSSEIfConnected } from "~/lib/sse"
+import { isCodexUserAgent } from "~/routes/models/codex-models"
+import {
+  handleProviderResponsesForProvider,
+  providerResponsesHandlerDependencies,
+} from "~/routes/provider/responses/handler"
 import {
   createCopilotTokenUsageRecorder,
   normalizeOptionalToken,
   normalizeResponsesUsage,
   type UsageTokens,
 } from "~/lib/token-usage"
-import { generateRequestIdFromPayload, getUUID } from "~/lib/utils"
-import type { SubagentMarker } from "~/lib/subagent"
 import {
-  createResponses as createCopilotResponses,
-  type ResponsesPayload,
-  type ResponsesResult,
-  type ResponseStreamEvent,
-} from "~/services/copilot/create-responses"
+  generateRequestIdFromPayload,
+  getUUID,
+  isAsyncIterable,
+} from "~/lib/utils"
+import type { SubagentMarker } from "~/lib/subagent"
+import type {
+  ResponsesPayload,
+  ResponsesResult,
+  ResponsesTransport,
+  ResponseStreamEvent,
+} from "~/lib/types/responses"
+import { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
 
+import { handleResponsesViaMessages } from "./messages-handler"
 import { createStreamIdTracker, fixStreamIds } from "./stream-id-sync"
 import {
   applyResponsesApiContextManagement,
   compactInputByLatestCompaction,
+  filterReasoningForTransport,
   getResponsesTransportForModel,
   getResponsesRequestOptions,
   hasTerminalCompactionTrigger,
+  normalizeInputImageDetails,
+  normalizeResponsesReasoningEffort,
   sanitizeOversizedInputImages,
+  sanitizeUnsupportedInputFields,
 } from "./utils"
 const logger = createHandlerLogger("responses-handler")
 
 export const responsesHandlerDependencies = {
   createResponses: createCopilotResponses,
+  findEndpointModel,
   isResponsesApiWebSearchEnabled: isConfiguredResponsesApiWebSearchEnabled,
+  resolveMappedModel,
 }
 
 export const handleResponses = async (c: Context) => {
@@ -51,18 +70,25 @@ export const handleResponses = async (c: Context) => {
   )
   const payload = await c.req.json<ResponsesPayload>()
   const requestedModel = payload.model
-  payload.model = FORCED_COPILOT_MODEL
-  payload.reasoning = {
-    ...(payload.reasoning ?? {}),
-    effort: FORCED_COPILOT_REASONING_EFFORT,
+  payload.model = responsesHandlerDependencies.resolveMappedModel(payload.model)
+  if (isForcedCopilotModelEnabled()) {
+    payload.model = FORCED_COPILOT_MODEL
+    payload.reasoning = {
+      ...(payload.reasoning ?? {}),
+      effort: FORCED_COPILOT_REASONING_EFFORT,
+    }
   }
 
-  const providerModelAlias = parseProviderModelAlias(payload.model)
+  const providerModelAlias = await resolveConfiguredProviderModelAlias(
+    payload.model,
+    providerResponsesHandlerDependencies.resolveProviderConfig,
+  )
   if (providerModelAlias) {
     payload.model = providerModelAlias.model
     return await handleProviderResponsesForProvider(c, {
       payload,
       provider: providerModelAlias.provider,
+      publicModel: requestedModel,
     })
   }
 
@@ -90,26 +116,41 @@ export const handleResponses = async (c: Context) => {
 
   const fallbackSessionId = sessionId ?? getUUID(requestId)
   logger.debug("Extracted session ID:", fallbackSessionId)
-  const recordUsage = createCopilotTokenUsageRecorder({
-    endpoint: "responses",
-    fallbackSessionId,
-    model: payload.model,
-  })
-
-  removeUnsupportedTools(payload)
-
-  if (!responsesHandlerDependencies.isResponsesApiWebSearchEnabled()) {
-    removeWebSearchTool(payload)
-  }
-
   const selectedModel =
-    state.models?.data.find((model) => model.id === payload.model)
-    ?? state.models?.data.find((model) => model.id === requestedModel)
+    responsesHandlerDependencies.findEndpointModel(payload.model)
+    ?? responsesHandlerDependencies.findEndpointModel(requestedModel)
+  const normalizedReasoningEffort = normalizeResponsesReasoningEffort(
+    payload,
+    selectedModel?.capabilities?.supports?.reasoning_effort,
+  )
+  if (normalizedReasoningEffort) {
+    logger.debug(
+      `Normalized reasoning effort from ${normalizedReasoningEffort.from} to ${normalizedReasoningEffort.to} based on the selected model capabilities`,
+    )
+  }
   const compactType =
     hasTerminalCompactionTrigger(payload) ? COMPACT_REQUEST : undefined
   const responsesTransport = getResponsesTransportForModel(selectedModel, {
     compactType,
   })
+
+  const useMessagesFallback = shouldFallbackToMessages(
+    c,
+    payload.model,
+    selectedModel,
+    responsesTransport,
+  )
+  if (useMessagesFallback) {
+    filterReasoningForTransport(payload, true)
+    return await handleResponsesViaMessages(c, {
+      payload,
+      publicModel: requestedModel,
+      targetModel: payload.model,
+      subagentMarker,
+      requestId,
+      sessionId: fallbackSessionId,
+    })
+  }
 
   if (!responsesTransport) {
     return c.json(
@@ -122,6 +163,35 @@ export const handleResponses = async (c: Context) => {
       },
       400,
     )
+  }
+
+  filterReasoningForTransport(payload, false)
+
+  const recordUsage = createCopilotTokenUsageRecorder({
+    endpoint: "responses",
+    fallbackSessionId,
+    model: payload.model,
+  })
+
+  const sanitizedUnsupportedFieldCount = sanitizeUnsupportedInputFields(payload)
+  if (sanitizedUnsupportedFieldCount > 0) {
+    logger.debug(
+      `Removed ${sanitizedUnsupportedFieldCount} unsupported input field(s) before forwarding to Copilot Responses`,
+    )
+  }
+
+  const normalizedImageDetailCount = normalizeInputImageDetails(payload)
+  if (normalizedImageDetailCount > 0) {
+    logger.debug(
+      `Normalized ${normalizedImageDetailCount} unsupported input image detail value(s) before forwarding to Copilot Responses`,
+    )
+  }
+
+  removeUnsupportedTools(payload)
+  fillEmptyNamespaceToolDescriptions(payload)
+
+  if (!responsesHandlerDependencies.isResponsesApiWebSearchEnabled()) {
+    removeWebSearchTool(payload)
   }
 
   const sanitizedImageCount = sanitizeOversizedInputImages(
@@ -166,6 +236,7 @@ export const handleResponses = async (c: Context) => {
     sessionId: fallbackSessionId,
     compactType,
     keepWebSocketAlive: Boolean(sessionId),
+    clientSignal: c.req.raw.signal,
     transport: responsesTransport,
   })
 
@@ -176,9 +247,12 @@ export const handleResponses = async (c: Context) => {
       let usage: UsageTokens = {}
       let firstEventAtMs: number | undefined
       let terminalType: string | undefined
+      const iterator = response[Symbol.asyncIterator]()
 
       try {
-        for await (const chunk of response) {
+        for await (const chunk of {
+          [Symbol.asyncIterator]: () => iterator,
+        }) {
           firstEventAtMs ??= Date.now()
           debugJson(logger, "Responses stream chunk:", chunk)
           const parsedEvent = parseResponsesStreamEvent(chunk)
@@ -204,7 +278,7 @@ export const handleResponses = async (c: Context) => {
             idTracker,
           )
 
-          await stream.writeSSE({
+          await writeSSEIfConnected(stream, {
             id: (chunk as { id?: string }).id,
             event: (chunk as { event?: string }).event,
             data: processedData,
@@ -222,9 +296,9 @@ export const handleResponses = async (c: Context) => {
           terminalType,
           usage,
         })
+        await iterator.return?.()
+        recordUsage(usage)
       }
-
-      recordUsage(usage)
     })
   }
 
@@ -253,10 +327,6 @@ export const handleResponses = async (c: Context) => {
   })
   return c.json(result)
 }
-
-const isAsyncIterable = <T>(value: unknown): value is AsyncIterable<T> =>
-  Boolean(value)
-  && typeof (value as AsyncIterable<T>)[Symbol.asyncIterator] === "function"
 
 const parsePayloadBytes = (value: string | undefined): number | undefined => {
   if (!value) {
@@ -315,6 +385,27 @@ const logResponsesPerformance = ({
 
 const isStreamingRequested = (payload: ResponsesPayload): boolean =>
   Boolean(payload.stream)
+
+const shouldFallbackToMessages = (
+  c: Context,
+  modelId: string,
+  selectedModel: { supported_endpoints?: Array<string> } | undefined,
+  responsesTransport: ResponsesTransport | null,
+): boolean => {
+  if (isCodexUserAgent(c.req.header("user-agent"))) {
+    return !(modelId.startsWith("gpt") || modelId.startsWith("codex"))
+  }
+
+  if (responsesTransport) {
+    return false
+  }
+
+  const supportedEndpoints = selectedModel?.supported_endpoints ?? []
+  return (
+    supportedEndpoints.includes("/v1/messages")
+    || supportedEndpoints.includes("/chat/completions")
+  )
+}
 
 const parseResponsesStreamEvent = (
   chunk: unknown,
@@ -385,6 +476,36 @@ export const removeUnsupportedTools = (payload: ResponsesPayload): void => {
   })
   if (dropped.length > 0) {
     logger.debug("Removed unsupported tools:", dropped)
+  }
+}
+
+export const fillEmptyNamespaceToolDescriptions = (
+  payload: ResponsesPayload,
+): void => {
+  fillEmptyNamespaceDescriptions(payload.tools)
+
+  if (!Array.isArray(payload.input)) return
+
+  for (const item of payload.input) {
+    if (!item || typeof item !== "object") continue
+    fillEmptyNamespaceDescriptions((item as Record<string, unknown>).tools)
+  }
+}
+
+const fillEmptyNamespaceDescriptions = (tools: unknown): void => {
+  if (!Array.isArray(tools)) return
+
+  for (const tool of tools) {
+    if (!tool || typeof tool !== "object") continue
+
+    const namespaceTool = tool as Record<string, unknown>
+    if (
+      namespaceTool.type === "namespace"
+      && namespaceTool.description === ""
+      && typeof namespaceTool.name === "string"
+    ) {
+      namespaceTool.description = namespaceTool.name
+    }
   }
 }
 

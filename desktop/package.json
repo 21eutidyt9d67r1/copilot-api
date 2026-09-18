@@ -1,15 +1,19 @@
 {
   "name": "copilot-api-desktop",
-  "version": "1.14.22",
+  "version": "2.6.1",
   "description": "Copilot API Desktop App",
   "author": "jeffreycao",
   "desktopName": "copilot-api.desktop",
   "main": "out/main/index.js",
+  "trustedDependencies": [
+    "electron"
+  ],
   "scripts": {
-    "dev": "electron-vite dev",
+    "dev": "node scripts/ensure-electron.mjs && electron-vite dev",
     "build": "electron-vite build",
     "build:server": "bun run --cwd .. build:desktop",
     "test": "bun test tests",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "preview": "electron-vite preview",
     "gen-icons": "rsvg-convert -w 1024 -h 1024 assets/tray-icon-colored.svg -o assets/icon.png",
     "lint": "eslint --cache .",
@@ -101,7 +105,7 @@
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
-    "electron": "^39.8.6",
+    "electron": "^43.4.1",
     "electron-builder": "^26.8.1",
     "electron-vite": "^3.1.0",
     "eslint": "^9.37.0",

@@ -1,30 +1,37 @@
 import type { Context } from "hono"
 
-import type { Model } from "~/services/copilot/get-models"
+import type { Model } from "~/lib/types/models"
 
 import { COMPACT_REQUEST } from "~/lib/compact"
 import {
   getClaudeAutoModel,
   getSmallModel,
   isMessagesApiEnabled,
+  resolveMappedModel,
 } from "~/lib/config"
 import {
   FORCED_COPILOT_MODEL,
   FORCED_COPILOT_REASONING_EFFORT,
+  isForcedCopilotModelEnabled,
 } from "~/lib/forced-copilot-model"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { findEndpointModel } from "~/lib/models"
-import { parseProviderModelAlias } from "~/lib/provider-model"
+import { resolveConfiguredProviderModelAlias } from "~/lib/provider-resolver"
 import { state } from "~/lib/state"
+import type { SubagentMarker } from "~/lib/subagent"
+import type { TokenUsageEndpoint } from "~/lib/token-usage"
 import {
   generateRequestIdFromPayload,
   getRootSessionId,
   getUUID,
 } from "~/lib/utils"
-import { handleProviderMessagesForProvider } from "~/routes/provider/messages/handler"
+import {
+  handleProviderMessagesForProvider,
+  providerMessagesHandlerDependencies,
+} from "~/routes/provider/messages/handler"
 import { getResponsesTransportForModel } from "~/routes/responses/utils"
 
-import type { AnthropicMessagesPayload } from "./anthropic-types"
+import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 import {
   handleWithChatCompletions,
   handleWithMessagesApi,
@@ -55,22 +62,50 @@ export const messagesFlowHandlers = {
 export async function handleCompletion(c: Context) {
   const anthropicPayload = await c.req.json<AnthropicMessagesPayload>()
 
-  anthropicPayload.model = FORCED_COPILOT_MODEL
-  anthropicPayload.output_config = {
-    ...(anthropicPayload.output_config ?? {}),
-    effort: FORCED_COPILOT_REASONING_EFFORT,
+  return await handleCompletionPayload(c, anthropicPayload)
+}
+
+export interface CompletionPayloadOptions {
+  compactType?: ReturnType<typeof getCompactType>
+  skipClaudeAutoModel?: boolean
+  skipModelMapping?: boolean
+  skipWebSearch?: boolean
+  usageEndpoint?: TokenUsageEndpoint
+  subagentMarker?: SubagentMarker | null
+  sessionId?: string
+  requestId?: string
+}
+
+export async function handleCompletionPayload(
+  c: Context,
+  anthropicPayload: AnthropicMessagesPayload,
+  dispatchOptions: CompletionPayloadOptions = {},
+) {
+  if (!dispatchOptions.skipModelMapping) {
+    anthropicPayload.model = resolveMappedModel(anthropicPayload.model)
+  }
+  if (isForcedCopilotModelEnabled()) {
+    anthropicPayload.model = FORCED_COPILOT_MODEL
+    anthropicPayload.output_config = {
+      ...(anthropicPayload.output_config ?? {}),
+      effort: FORCED_COPILOT_REASONING_EFFORT,
+    }
   }
 
-  const webSearchResult = await tryHandleWebSearch(c, anthropicPayload, {
-    logger,
-    forwardToProvider: (ctx, payload, provider) =>
-      handleProviderMessagesForProvider(ctx, { payload, provider }),
-  })
-  if (webSearchResult) return webSearchResult
+  if (!dispatchOptions.skipWebSearch) {
+    const webSearchResult = await tryHandleWebSearch(c, anthropicPayload, {
+      logger,
+      forwardToProvider: (ctx, payload, provider) =>
+        handleProviderMessagesForProvider(ctx, { payload, provider }),
+    })
+    if (webSearchResult) return webSearchResult
+  }
 
   const claudeAutoModel = getClaudeAutoModel()
   const shouldUseClaudeAutoModel = Boolean(
-    claudeAutoModel && isClaudeAutoModelRequest(anthropicPayload),
+    !dispatchOptions.skipClaudeAutoModel
+      && claudeAutoModel
+      && isClaudeAutoModelRequest(anthropicPayload),
   )
   if (claudeAutoModel && shouldUseClaudeAutoModel) {
     consola.debug(
@@ -79,12 +114,16 @@ export async function handleCompletion(c: Context) {
     anthropicPayload.model = claudeAutoModel
   }
 
-  const providerModelAlias = parseProviderModelAlias(anthropicPayload.model)
+  const providerModelAlias = await resolveConfiguredProviderModelAlias(
+    anthropicPayload.model,
+    providerMessagesHandlerDependencies.resolveProviderConfig,
+  )
   if (providerModelAlias) {
     anthropicPayload.model = providerModelAlias.model
     return await handleProviderMessagesForProvider(c, {
       payload: anthropicPayload,
       provider: providerModelAlias.provider,
+      usageEndpoint: dispatchOptions.usageEndpoint,
     })
   }
 
@@ -94,15 +133,19 @@ export async function handleCompletion(c: Context) {
 
   sanitizeIdeTools(anthropicPayload)
 
-  const subagentMarker = parseSubagentMarkerFromFirstUser(anthropicPayload)
+  const subagentMarker =
+    dispatchOptions.subagentMarker
+    ?? parseSubagentMarkerFromFirstUser(anthropicPayload)
   if (subagentMarker) {
     debugJson(logger, "Detected Subagent marker:", subagentMarker)
   }
 
-  let sessionId = getRootSessionId(anthropicPayload, c)
+  let sessionId =
+    dispatchOptions.sessionId ?? getRootSessionId(anthropicPayload, c)
 
   // claude code and opencode compact / auto-continue detection
-  const compactType = getCompactType(anthropicPayload)
+  const compactType =
+    dispatchOptions.compactType ?? getCompactType(anthropicPayload)
 
   // fix claude code 2.0.28+ warmup request consume premium request, forcing small model if no tools are used
   // set "CLAUDE_CODE_SUBAGENT_MODEL": "you small model" also can avoid this
@@ -139,7 +182,9 @@ export async function handleCompletion(c: Context) {
     applyLastMessageCacheControl(anthropicPayload, lastMessageCacheControl)
   }
 
-  const requestId = generateRequestIdFromPayload(anthropicPayload, sessionId)
+  const requestId =
+    dispatchOptions.requestId
+    ?? generateRequestIdFromPayload(anthropicPayload, sessionId)
   logger.debug("Generated request ID:", requestId)
 
   if (!sessionId) {
@@ -147,13 +192,16 @@ export async function handleCompletion(c: Context) {
   }
   logger.debug("Extracted session ID:", sessionId)
 
-  anthropicPayload.model = FORCED_COPILOT_MODEL
-  anthropicPayload.output_config = {
-    ...(anthropicPayload.output_config ?? {}),
-    effort: FORCED_COPILOT_REASONING_EFFORT,
+  if (isForcedCopilotModelEnabled()) {
+    anthropicPayload.model = FORCED_COPILOT_MODEL
+    anthropicPayload.output_config = {
+      ...(anthropicPayload.output_config ?? {}),
+      effort: FORCED_COPILOT_REASONING_EFFORT,
+    }
   }
   const selectedModel = findEndpointModel(anthropicPayload.model)
-  anthropicPayload.model = FORCED_COPILOT_MODEL
+  if (!isForcedCopilotModelEnabled())
+    anthropicPayload.model = selectedModel?.id ?? anthropicPayload.model
 
   if (shouldUseMessagesApi(selectedModel)) {
     return await messagesFlowHandlers.handleWithMessagesApi(
@@ -167,6 +215,7 @@ export async function handleCompletion(c: Context) {
         sessionId,
         compactType,
         logger,
+        usageEndpoint: dispatchOptions.usageEndpoint,
       },
     )
   }
@@ -182,6 +231,7 @@ export async function handleCompletion(c: Context) {
         sessionId,
         compactType,
         logger,
+        usageEndpoint: dispatchOptions.usageEndpoint,
       },
     )
   }
@@ -196,6 +246,7 @@ export async function handleCompletion(c: Context) {
       sessionId,
       compactType,
       logger,
+      usageEndpoint: dispatchOptions.usageEndpoint,
     },
   )
 }

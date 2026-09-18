@@ -1,9 +1,8 @@
 import { requestContext, generateTraceId } from "~/lib/request-context"
 import { state } from "~/lib/state"
-import type { TokenUsagePricingConfig } from "~/lib/config"
 
 import { EventBus } from "../event-bus"
-import { resolveTokenUsageCost } from "./pricing"
+import { resolveTokenUsageCost, type TokenUsagePricingConfig } from "./pricing"
 import {
   enqueueTokenUsageWrite,
   hasAnyToken,
@@ -114,7 +113,7 @@ function toPersistedEvent(
   }
 
   const now = new Date()
-  const cost = resolveTokenUsageCost(input)
+  const cost = resolveTokenUsageCost({ ...input, at: now })
   return {
     cache_creation_input_tokens: normalizeToken(
       input.cache_creation_input_tokens,

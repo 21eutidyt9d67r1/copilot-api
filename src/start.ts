@@ -8,15 +8,29 @@ import invariant from "tiny-invariant"
 
 import { runProviderSetup } from "./auth"
 import { listEnabledProviders, mergeConfigWithDefaults } from "./lib/config"
-import { readGitHubToken } from "./lib/credential-store"
+import {
+  GITHUB_TOKEN_ENV,
+  readGitHubToken,
+  readGitHubTokenFromEnv,
+} from "./lib/credential-store"
 import { createWarningFileReporter } from "./lib/file-logging"
 import { getLatestModelForFamily } from "./lib/models"
 import { initOpencodeVersion } from "./lib/opencode"
 import { ensurePaths } from "./lib/paths"
 import { initProxyFromEnv } from "./lib/proxy"
+import {
+  getConfiguredApiKeys,
+  getMissingApiKeysMessage,
+} from "./lib/request-auth"
+import {
+  DEFAULT_SERVER_HOST,
+  formatServerUrl,
+  resolveServerBinding,
+} from "./lib/server-host"
 import { generateEnvScript } from "./lib/shell"
 import { state } from "./lib/state"
 import { logUser, setupCopilotToken } from "./lib/token"
+import { cacheModels } from "./services/copilot/models-cache"
 import {
   closeResponsesWebSocket,
   handleResponsesWebSocketMessage,
@@ -24,13 +38,13 @@ import {
 } from "./responses-websocket-server"
 import {
   cacheMacMachineId,
-  cacheModels,
   cacheVSCodeVersion,
   cacheVsCodeSessionId,
   cacheVsCodeDeviceId,
-} from "./lib/utils"
+} from "./services/vscode-env"
 
 interface RunServerOptions {
+  host: string
   port: number
   verbose: boolean
   githubToken?: string
@@ -40,17 +54,36 @@ interface RunServerOptions {
 }
 
 let _activeBunServer: ReturnType<typeof Bun.serve> | undefined
+type GitHubTokenSource = "cli" | "env" | "file"
+
+// The environment is preferred over the token file so the token never has to
+// travel through the process list; --github-token stays first for callers that
+// opt in explicitly.
+async function resolveGitHubToken(
+  cliToken: string | undefined,
+): Promise<{ token: string; source: GitHubTokenSource } | null> {
+  if (cliToken) return { token: cliToken, source: "cli" }
+
+  const envToken = readGitHubTokenFromEnv()
+  if (envToken) return { token: envToken, source: "env" }
+
+  const fileToken = await readGitHubToken()
+  if (fileToken) return { token: fileToken, source: "file" }
+
+  return null
+}
 
 async function setupCopilotMode(
   githubToken: string,
-  fromCli: boolean,
+  source: GitHubTokenSource,
   serverUrl: string,
   claudeCode: boolean,
 ): Promise<void> {
   state.githubToken = githubToken
   consola.info(
-    fromCli ?
-      "Using provided GitHub token"
+    source === "cli" ? "Using provided GitHub token"
+    : source === "env" ?
+      `Using GitHub token from the ${GITHUB_TOKEN_ENV} environment variable`
     : "Using GitHub token from local file",
   )
 
@@ -110,6 +143,9 @@ function runClaudeCode(serverUrl: string): void {
       CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false",
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "true",
       CLAUDE_CODE_ENABLE_AWAY_SUMMARY: "0",
+      CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
+      CLAUDE_CODE_EFFORT_LEVEL: "max",
+      MCP_CONNECT_TIMEOUT_MS: "20000",
     },
     "claude",
   )
@@ -140,7 +176,8 @@ async function setupProviderMode(
   await runProviderSetup()
 
   if (state.githubToken) {
-    await setupCopilotMode(state.githubToken, false, serverUrl, claudeCode)
+    // The setup flow persisted the token with the credential store.
+    await setupCopilotMode(state.githubToken, "file", serverUrl, claudeCode)
     return
   }
 
@@ -164,6 +201,17 @@ export async function runServer(options: RunServerOptions): Promise<void> {
 
   mergeConfigWithDefaults()
 
+  const configuredApiKeys = getConfiguredApiKeys()
+  const binding = resolveServerBinding(
+    options.host,
+    configuredApiKeys.length > 0,
+  )
+
+  const missingApiKeysMessage = getMissingApiKeysMessage()
+  if (missingApiKeysMessage) {
+    consola.info(missingApiKeysMessage)
+  }
+
   await initOpencodeVersion()
 
   if (options.proxyEnv) {
@@ -178,13 +226,13 @@ export async function runServer(options: RunServerOptions): Promise<void> {
 
   state.showToken = options.showToken
 
-  const serverUrl = `http://localhost:${options.port}`
+  const serverUrl = formatServerUrl(binding.clientHostname, options.port)
 
-  const githubToken = options.githubToken || (await readGitHubToken())
-  if (githubToken) {
+  const resolvedGitHubToken = await resolveGitHubToken(options.githubToken)
+  if (resolvedGitHubToken) {
     await setupCopilotMode(
-      githubToken,
-      Boolean(options.githubToken),
+      resolvedGitHubToken.token,
+      resolvedGitHubToken.source,
       serverUrl,
       options.claudeCode,
     )
@@ -196,7 +244,8 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     `🌐 Usage Viewer: ${serverUrl}/usage-viewer?endpoint=${serverUrl}/usage`,
   )
 
-  const { server } = await import("./server")
+  const { createServer } = await import("./server")
+  const server = createServer({ networkExposed: binding.networkExposed })
 
   if (typeof Bun !== "undefined") {
     if (_activeBunServer) {
@@ -225,7 +274,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
 
         return server.fetch(request)
       },
-      hostname: process.env.HOST ?? "127.0.0.1",
+      hostname: binding.hostname,
       idleTimeout: 0,
       port: options.port,
       websocket: {
@@ -252,7 +301,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
 
   serve({
     fetch: server.fetch as ServerHandler,
-    hostname: process.env.HOST ?? "127.0.0.1",
+    hostname: binding.hostname,
     port: options.port,
   })
 }
@@ -263,6 +312,11 @@ export const start = defineCommand({
     description: "Start the Copilot API server",
   },
   args: {
+    host: {
+      type: "string",
+      default: process.env.HOST?.trim() || DEFAULT_SERVER_HOST,
+      description: "Host to listen on",
+    },
     port: {
       alias: "p",
       type: "string",
@@ -301,6 +355,7 @@ export const start = defineCommand({
   },
   run({ args }) {
     return runServer({
+      host: args.host,
       port: Number.parseInt(args.port, 10),
       verbose: args.verbose,
       githubToken: args["github-token"],

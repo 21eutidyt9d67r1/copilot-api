@@ -7,7 +7,7 @@ import type {
   CodexModelsResponse,
   CodexReasoningEffort,
 } from "~/routes/models/codex-models-types"
-import type { Model } from "~/services/copilot/get-models"
+import type { Model } from "~/lib/types/models"
 
 interface CachedCodexModels {
   models?: Array<CodexModel>

@@ -16,6 +16,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18.0"
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -26,13 +30,13 @@ jobs:
       - name: Build server
         run: bun run build
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22.13.0"
-
       - name: Install desktop dependencies
         working-directory: desktop
         run: bun install --frozen-lockfile
+
+      - name: Typecheck desktop
+        working-directory: desktop
+        run: bun run typecheck
 
       - name: Build macOS arm64 package
         working-directory: desktop
@@ -53,6 +57,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18.0"
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -63,13 +71,13 @@ jobs:
       - name: Build server
         run: bun run build
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22.13.0"
-
       - name: Install desktop dependencies
         working-directory: desktop
         run: bun install --frozen-lockfile
+
+      - name: Typecheck desktop
+        working-directory: desktop
+        run: bun run typecheck
 
       - name: Build Windows package
         working-directory: desktop
@@ -92,6 +100,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18.0"
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -102,13 +114,13 @@ jobs:
       - name: Build server
         run: bun run build
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22.13.0"
-
       - name: Install desktop dependencies
         working-directory: desktop
         run: bun install --frozen-lockfile
+
+      - name: Typecheck desktop
+        working-directory: desktop
+        run: bun run typecheck
 
       - name: Build Linux x64 package
         working-directory: desktop

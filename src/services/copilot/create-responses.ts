@@ -1,9 +1,19 @@
 import consola from "consola"
-import { events } from "fetch-event-stream"
 import { Buffer } from "node:buffer"
 import { createHash, randomUUID } from "node:crypto"
 
 import type { SubagentMarker } from "~/lib/subagent"
+import type {
+  CreateResponsesReturn,
+  ResponseInputItem,
+  ResponseInputMessage,
+  ResponseStreamEvent,
+  ResponsesPayload,
+  ResponsesResult,
+  ResponsesStream,
+  ResponsesTransport,
+} from "~/lib/types/responses"
+export type * from "~/lib/types/responses"
 import type { PooledWebSocketRequest } from "~/services/responses-websocket"
 
 import {
@@ -14,6 +24,7 @@ import {
   prepareInteractionHeaders,
 } from "~/lib/api-config"
 import { COMPACT_REQUEST, type CompactType } from "~/lib/compact"
+import { getUpstreamTransportConfig } from "~/lib/config"
 import {
   logCopilotQuotaSnapshots,
   logCopilotRateLimits,
@@ -23,6 +34,7 @@ import { HTTPError } from "~/lib/error"
 import {
   FORCED_COPILOT_MODEL,
   FORCED_COPILOT_REASONING_EFFORT,
+  isForcedCopilotModelEnabled,
 } from "~/lib/forced-copilot-model"
 import { state } from "~/lib/state"
 import {
@@ -37,555 +49,13 @@ import {
   recoverStaleResponsesPreviousId,
 } from "~/services/copilot/responses-session-state"
 
-export interface ResponsesPayload {
-  model: string
-  instructions?: string | null
-  input?: string | Array<ResponseInputItem>
-  tools?: Array<Tool> | null
-  tool_choice?: ToolChoiceOptions | ToolChoiceFunction
-  temperature?: number | null
-  top_p?: number | null
-  max_output_tokens?: number | null
-  metadata?: Metadata | null
-  stream?: boolean | null
-  safety_identifier?: string | null
-  prompt_cache_key?: string | null
-  prompt_cache_retention?: "in_memory" | "24h" | null
-  parallel_tool_calls?: boolean | null
-  store?: boolean | null
-  reasoning?: Reasoning | null
-  context_management?: Array<ResponseContextManagementItem> | null
-  include?: Array<ResponseIncludable>
-  service_tier?: string | null // NOTE: Unsupported by GitHub Copilot
-  [key: string]: unknown
-}
-
-export type ToolChoiceOptions = "none" | "auto" | "required"
-export type ToolSearchExecution = "client" | "server"
-
-export interface ToolChoiceFunction {
-  name: string
-  type: "function"
-}
-
-export type Tool =
-  | FunctionTool
-  | ToolSearchTool
-  | NamespaceTool
-  | Record<string, unknown>
-
-export interface FunctionTool {
-  name: string
-  parameters: { [key: string]: unknown } | null
-  strict: boolean | null
-  type: "function"
-  description?: string | null
-  defer_loading?: boolean | null
-}
-
-export interface ToolSearchTool {
-  type: "tool_search"
-  execution?: ToolSearchExecution | null
-  description?: string | null
-  parameters?: { [key: string]: unknown } | null
-}
-
-export interface NamespaceTool {
-  type: "namespace"
-  name: string
-  description?: string | null
-  tools: Array<FunctionTool>
-}
-
-export type ResponseIncludable =
-  | "file_search_call.results"
-  | "web_search_call.results"
-  | "web_search_call.action.sources"
-  | "message.input_image.image_url"
-  | "computer_call_output.output.image_url"
-  | "reasoning.encrypted_content"
-  | "code_interpreter_call.outputs"
-  | "message.output_text.logprobs"
-
-export interface Reasoning {
-  effort?:
-    | "none"
-    | "minimal"
-    | "low"
-    | "medium"
-    | "high"
-    | "xhigh"
-    | "max"
-    | null
-  summary?: "auto" | "concise" | "detailed" | null
-  context?: "auto" | "current_turn" | "all_turns" | null
-}
-
-export interface ResponseContextManagementCompactionItem {
-  type: "compaction"
-  compact_threshold: number
-}
-
-export type ResponseContextManagementItem =
-  ResponseContextManagementCompactionItem
-
-export interface ResponseInputMessage {
-  type?: "message"
-  role: "user" | "assistant" | "system" | "developer"
-  content?: string | Array<ResponseInputContent>
-  status?: string
-  phase?: "commentary" | "final_answer"
-}
-
-export interface ResponseFunctionToolCallItem {
-  type: "function_call"
-  call_id: string
-  name: string
-  arguments: string
-  status?: "in_progress" | "completed" | "incomplete"
-  namespace?: string | null
-}
-
-export interface ResponseFunctionCallOutputItem {
-  type: "function_call_output"
-  call_id: string
-  output: string | Array<ResponseInputContent>
-  status?: "in_progress" | "completed" | "incomplete"
-}
-
-export interface ResponseToolSearchCallItem {
-  type: "tool_search_call"
-  call_id: string
-  arguments: Record<string, unknown> | string
-  execution?: ToolSearchExecution | null
-  status?: "in_progress" | "completed" | "incomplete"
-}
-
-export interface ResponseToolSearchOutputItem {
-  type: "tool_search_output"
-  call_id: string
-  tools: Array<Tool>
-  execution?: ToolSearchExecution | null
-  status?: "in_progress" | "completed" | "incomplete"
-}
-
-export interface ResponseInputReasoning {
-  id?: string
-  type: "reasoning"
-  summary: Array<{
-    type: "summary_text"
-    text: string
-  }>
-  encrypted_content: string
-}
-
-export interface ResponseInputCompaction {
-  id: string
-  type: "compaction"
-  encrypted_content: string
-}
-
-export interface ResponseInputCompactionTrigger {
-  type: "compaction_trigger"
-}
-
-export interface ResponseInputAdditionalTools {
-  id?: string
-  role: "developer"
-  tools: Array<Tool>
-  type: "additional_tools"
-}
-
-export type ResponseInputItem =
-  | ResponseInputMessage
-  | ResponseFunctionToolCallItem
-  | ResponseFunctionCallOutputItem
-  | ResponseToolSearchCallItem
-  | ResponseToolSearchOutputItem
-  | ResponseInputReasoning
-  | ResponseInputCompaction
-  | ResponseInputCompactionTrigger
-  | ResponseInputAdditionalTools
-  | Record<string, unknown>
-
-export type ResponseInputContent =
-  | ResponseInputText
-  | ResponseInputImage
-  | ResponseInputFile
-  | Record<string, unknown>
-
-export interface ResponseInputText {
-  type: "input_text" | "output_text"
-  text: string
-}
-
-export interface ResponseInputImage {
-  type: "input_image"
-  image_url?: string | null
-  file_id?: string | null
-  detail: "low" | "high" | "auto"
-}
-
-export interface ResponseInputFile {
-  type: "input_file"
-  file_data?: string | null
-  file_id?: string | null
-  filename?: string | null
-}
-
-export interface ResponsesResult {
-  id: string
-  object: "response"
-  created_at: number
-  model: string
-  output: Array<ResponseOutputItem>
-  output_text: string
-  status: string
-  copilot_usage?: CopilotUsage | null
-  usage?: ResponseUsage | null
-  error: ResponseError | null
-  incomplete_details: IncompleteDetails | null
-  instructions: string | null
-  metadata: Metadata | null
-  parallel_tool_calls: boolean
-  temperature: number | null
-  tool_choice: unknown
-  tools: Array<Tool>
-  top_p: number | null
-}
-
-export interface CopilotUsage {
-  total_nano_aiu?: number | null
-}
-
-export type Metadata = { [key: string]: string }
-
-export interface IncompleteDetails {
-  reason?: "max_output_tokens" | "content_filter"
-}
-
-export interface ResponseError {
-  code: string | null
-  message: string
-}
-
-export type ResponseOutputItem =
-  | ResponseOutputMessage
-  | ResponseOutputReasoning
-  | ResponseOutputFunctionCall
-  | ResponseOutputToolSearchCall
-  | ResponseOutputToolSearchOutput
-  | ResponseOutputWebSearchCall
-  | ResponseOutputCompaction
-
-export interface ResponseOutputMessage {
-  id: string
-  type: "message"
-  role: "assistant"
-  status: "completed" | "in_progress" | "incomplete"
-  content?: Array<ResponseOutputContentBlock>
-}
-
-export interface ResponseOutputReasoning {
-  id: string
-  type: "reasoning"
-  summary?: Array<ResponseReasoningBlock>
-  encrypted_content?: string
-  status?: "completed" | "in_progress" | "incomplete"
-}
-
-export interface ResponseReasoningBlock {
-  type: string
-  text?: string
-}
-
-export interface ResponseOutputFunctionCall {
-  id?: string
-  type: "function_call"
-  call_id: string
-  name: string
-  arguments: string
-  status?: "in_progress" | "completed" | "incomplete"
-  namespace?: string | null
-}
-
-export interface ResponseOutputToolSearchCall {
-  id?: string
-  type: "tool_search_call"
-  call_id: string
-  arguments: Record<string, unknown> | string
-  execution?: ToolSearchExecution | null
-  status?: "in_progress" | "completed" | "incomplete"
-}
-
-export interface ResponseOutputToolSearchOutput {
-  id?: string
-  type: "tool_search_output"
-  call_id: string
-  tools: Array<Tool>
-  execution?: ToolSearchExecution | null
-  status?: "in_progress" | "completed" | "incomplete"
-}
-
-export interface ResponseOutputWebSearchCall {
-  id?: string
-  type: "web_search_call"
-  action?: {
-    query?: string
-    queries?: Array<string>
-    sources?: Array<{ type?: "url"; url: string }>
-    type?: string
-    url?: string
-    pattern?: string
-  }
-  status?: "in_progress" | "searching" | "completed" | "failed"
-}
-
-export interface ResponseOutputCompaction {
-  id: string
-  type: "compaction"
-  encrypted_content: string
-}
-
-export type ResponseOutputContentBlock =
-  | ResponseOutputText
-  | ResponseOutputRefusal
-  | Record<string, unknown>
-
-export interface ResponseOutputText {
-  type: "output_text"
-  text: string
-  annotations: Array<unknown>
-}
-
-export interface ResponseOutputRefusal {
-  type: "refusal"
-  refusal: string
-}
-
-export interface ResponseUsage {
-  input_tokens: number
-  output_tokens?: number
-  total_tokens: number
-  input_tokens_details?: {
-    cached_tokens: number
-    cache_write_tokens?: number
-  }
-  output_tokens_details?: {
-    reasoning_tokens: number
-  }
-}
-
-export type ResponseStreamEvent =
-  | ResponseCompletedEvent
-  | ResponseIncompleteEvent
-  | ResponseCreatedEvent
-  | ResponseInProgressEvent
-  | ResponseErrorEvent
-  | ResponseFunctionCallArgumentsDeltaEvent
-  | ResponseFunctionCallArgumentsDoneEvent
-  | ResponseFailedEvent
-  | ResponseOutputItemAddedEvent
-  | ResponseOutputItemDoneEvent
-  | ResponseContentPartAddedEvent
-  | ResponseOutputTextAnnotationAddedEvent
-  | ResponseContentPartDoneEvent
-  | ResponseWebSearchCallInProgressEvent
-  | ResponseWebSearchCallSearchingEvent
-  | ResponseWebSearchCallCompletedEvent
-  | ResponseReasoningSummaryPartAddedEvent
-  | ResponseReasoningSummaryPartDoneEvent
-  | ResponseReasoningSummaryTextDeltaEvent
-  | ResponseReasoningSummaryTextDoneEvent
-  | ResponseTextDeltaEvent
-  | ResponseTextDoneEvent
-
-export interface ResponseCompletedEvent {
-  copilot_quota_snapshots?: Record<string, CopilotQuotaSnapshot>
-  copilot_usage?: CopilotUsage | null
-  response: ResponsesResult
-  sequence_number: number
-  type: "response.completed"
-}
-
-export interface ResponseIncompleteEvent {
-  copilot_usage?: CopilotUsage | null
-  response: ResponsesResult
-  sequence_number: number
-  type: "response.incomplete"
-}
-
-export interface ResponseCreatedEvent {
-  response: ResponsesResult
-  sequence_number: number
-  type: "response.created"
-}
-
-export interface ResponseInProgressEvent {
-  response: ResponsesResult
-  sequence_number: number
-  type: "response.in_progress"
-}
-
-export interface ResponseErrorEvent {
-  code: string | null
-  message: string
-  param: string | null
-  sequence_number: number
-  type: "error"
-  error?: {
-    type?: string | null
-    code: string | null
-    message: string
-  }
-  status_code?: number
-  headers?: Record<string, string>
-}
-
-export interface ResponseFunctionCallArgumentsDeltaEvent {
-  delta: string
-  item_id: string
-  output_index: number
-  sequence_number: number
-  type: "response.function_call_arguments.delta"
-}
-
-export interface ResponseFunctionCallArgumentsDoneEvent {
-  arguments: string
-  item_id: string
-  name: string
-  output_index: number
-  sequence_number: number
-  type: "response.function_call_arguments.done"
-}
-
-export interface ResponseFailedEvent {
-  copilot_usage?: CopilotUsage | null
-  response: ResponsesResult
-  sequence_number: number
-  type: "response.failed"
-}
-
-export interface ResponseOutputItemAddedEvent {
-  item: ResponseOutputItem
-  output_index: number
-  sequence_number: number
-  type: "response.output_item.added"
-}
-
-export interface ResponseOutputItemDoneEvent {
-  item: ResponseOutputItem
-  output_index: number
-  sequence_number: number
-  type: "response.output_item.done"
-}
-
-export interface ResponseContentPartAddedEvent {
-  content_index: number
-  item_id: string
-  output_index: number
-  part: ResponseOutputContentBlock
-  sequence_number: number
-  type: "response.content_part.added"
-}
-
-export interface ResponseOutputTextAnnotationAddedEvent {
-  annotation: unknown
-  annotation_index?: number
-  content_index: number
-  item_id: string
-  output_index: number
-  sequence_number: number
-  type: "response.output_text.annotation.added"
-}
-
-export interface ResponseContentPartDoneEvent {
-  content_index: number
-  item_id: string
-  output_index: number
-  part: ResponseOutputContentBlock
-  sequence_number: number
-  type: "response.content_part.done"
-}
-
-export interface ResponseWebSearchCallInProgressEvent {
-  item_id: string
-  output_index: number
-  sequence_number: number
-  type: "response.web_search_call.in_progress"
-}
-
-export interface ResponseWebSearchCallSearchingEvent {
-  item_id: string
-  output_index: number
-  sequence_number: number
-  type: "response.web_search_call.searching"
-}
-
-export interface ResponseWebSearchCallCompletedEvent {
-  item_id: string
-  output_index: number
-  sequence_number: number
-  type: "response.web_search_call.completed"
-}
-
-export interface ResponseReasoningSummaryPartAddedEvent {
-  item_id: string
-  output_index: number
-  part: ResponseReasoningBlock
-  sequence_number: number
-  summary_index: number
-  type: "response.reasoning_summary_part.added"
-}
-
-export interface ResponseReasoningSummaryPartDoneEvent {
-  item_id: string
-  output_index: number
-  part: ResponseReasoningBlock
-  sequence_number: number
-  summary_index: number
-  type: "response.reasoning_summary_part.done"
-}
-
-export interface ResponseReasoningSummaryTextDeltaEvent {
-  delta: string
-  item_id: string
-  output_index: number
-  sequence_number: number
-  summary_index: number
-  type: "response.reasoning_summary_text.delta"
-}
-
-export interface ResponseReasoningSummaryTextDoneEvent {
-  item_id: string
-  output_index: number
-  sequence_number: number
-  summary_index: number
-  text: string
-  type: "response.reasoning_summary_text.done"
-}
-
-export interface ResponseTextDeltaEvent {
-  content_index: number
-  delta: string
-  item_id: string
-  output_index: number
-  sequence_number: number
-  type: "response.output_text.delta"
-}
-
-export interface ResponseTextDoneEvent {
-  content_index: number
-  item_id: string
-  output_index: number
-  sequence_number: number
-  text: string
-  type: "response.output_text.done"
-}
-
-export type ResponsesStream = ReturnType<typeof events>
-export type CreateResponsesReturn = ResponsesResult | ResponsesStream
-export type ResponsesTransport = "http" | "websocket"
+import {
+  createResponsesSafeStream,
+  encodePoolKeyPart,
+  isTerminalResponsesStreamChunk,
+} from "~/services/responses-websocket-helpers"
+import { createResponsesHttpEventStream } from "~/services/responses-http"
+import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
 
 const RESPONSES_GENERATION_CAPACITY = 12
 const MEDIUM_RESPONSES_PAYLOAD_BYTES = 1024 * 1024
@@ -621,6 +91,7 @@ interface ResponsesRequestOptions {
   connectionId?: string
   keepWebSocketAlive?: boolean
   transport?: ResponsesTransport
+  clientSignal?: AbortSignal
 }
 
 export const createResponses = async (
@@ -638,14 +109,17 @@ export const createResponses = async (
     connectionId,
     keepWebSocketAlive = false,
     transport = "http",
+    clientSignal,
   }: ResponsesRequestOptions,
 ): Promise<CreateResponsesReturn> => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
 
-  payload.model = FORCED_COPILOT_MODEL
-  payload.reasoning = {
-    ...(payload.reasoning ?? {}),
-    effort: FORCED_COPILOT_REASONING_EFFORT,
+  if (isForcedCopilotModelEnabled()) {
+    payload.model = FORCED_COPILOT_MODEL
+    payload.reasoning = {
+      ...(payload.reasoning ?? {}),
+      effort: FORCED_COPILOT_REASONING_EFFORT,
+    }
   }
   const strippedUnsupportedEncryptedContent =
     stripUnsupportedEncryptedInputContent(payload)
@@ -689,6 +163,7 @@ export const createResponses = async (
     compactType === COMPACT_REQUEST ? "http" : transport
 
   if (payload.stream === true && effectiveTransport === "websocket") {
+    clientSignal?.throwIfAborted()
     const websocketRequest = prepareResponsesWebSocketRequest(
       payload,
       headers,
@@ -703,6 +178,7 @@ export const createResponses = async (
     const stream = createPooledResponsesWebSocketStream(
       websocketRequest,
       keepWebSocketAlive,
+      clientSignal ?? signal,
     )
     return limitConcurrentResponsesStream(stream, generationWeight, {
       generationPriority,
@@ -728,7 +204,11 @@ export const createResponses = async (
     sessionId,
   })
   try {
-    const response = await createHttpResponses(payload, headers, signal)
+    const response = await createHttpResponses(
+      payload,
+      headers,
+      clientSignal ?? signal,
+    )
     if (isAsyncIterableResponsesStream(response)) {
       return releaseResponsesGenerationAfterStream(response, releaseGeneration)
     }
@@ -958,14 +438,22 @@ const createHttpResponses = async (
   let currentPayload = { ...payload }
   delete currentPayload.previous_response_id
   const recoveredEncryptedSelectors = new Set<string>()
+  const transportConfig = getUpstreamTransportConfig()
 
   while (true) {
-    const response = await fetch(`${copilotBaseUrl(state)}/responses`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(currentPayload),
-      signal,
-    })
+    const response = await fetchUpstreamWithLifecycle(
+      `${copilotBaseUrl(state)}/responses`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(currentPayload),
+      },
+      {
+        clientSignal: signal,
+        headersTimeoutMs: transportConfig.headersTimeoutMs,
+        streamInactivityTimeoutMs: transportConfig.streamInactivityTimeoutMs,
+      },
+    )
 
     logCopilotRateLimits(response.headers)
 
@@ -996,7 +484,7 @@ const createHttpResponses = async (
     }
 
     if (currentPayload.stream) {
-      return events(response)
+      return createResponsesSafeStream(createResponsesHttpEventStream(response))
     }
 
     return (await response.json()) as ResponsesResult
@@ -1140,24 +628,41 @@ export const getResponsesWebSocketInitiator = (
 const createPooledResponsesWebSocketStream = (
   request: ResponsesWebSocketRequest,
   keepAlive: boolean,
+  clientSignal?: AbortSignal,
 ): ResponsesStream =>
   createResponsesSafeStream(
-    createRecoverableResponsesWebSocketStream(request, keepAlive),
+    createClientPreflightStream(
+      createRecoverableResponsesWebSocketStream(request, keepAlive),
+      clientSignal,
+    ),
   )
+
+const getResponsesWebSocketOptions = () => {
+  const config = getUpstreamTransportConfig()
+  return {
+    maxBufferedBytes: config.websocketMaxBufferedBytes,
+    maxBufferedMessages: config.websocketMaxBufferedMessages,
+    openTimeoutMs: config.websocketOpenTimeoutMs,
+    poolIdleTimeoutMs: config.websocketPoolIdleTimeoutMs,
+    streamInactivityTimeoutMs: config.streamInactivityTimeoutMs,
+  }
+}
 
 const createRawResponsesWebSocketStream = (
   request: ResponsesWebSocketRequest,
   keepAlive: boolean,
 ): AsyncIterable<ResponsesStreamChunk> =>
   createPooledWebSocketStream(request, {
+    ...getResponsesWebSocketOptions(),
     createChunk: createResponsesWebSocketStreamChunk,
     discardTerminalChunk: (chunk) =>
       Boolean(getResponsesStreamError(chunk.data)),
     isTerminalChunk: isTerminalResponsesStreamChunk,
     openErrorMessage: "Failed to create responses websocket",
-    streamErrorMessage: "Responses websocket stream error",
+    streamErrorMessage:
+      "Upstream connection lost, Responses websocket stream error",
     terminalChunkMissingMessage:
-      "Responses websocket ended without a terminal response",
+      "Responses websocket ended without a terminal response, retry your request.",
     idleTimeoutMs: keepAlive ? null : undefined,
     preparePayload: async (payload, context) => {
       const compacted = limitResponsesWebSocketPayload(payload)
@@ -2053,14 +1558,12 @@ const createUnavailableEncryptedContextNotice = (): ResponseInputMessage => ({
 
 const INVALID_ALL_ENCRYPTED_CONTENT = "gateway:all-encrypted-input"
 
-const createResponsesSafeStream = async function* (
-  source: AsyncIterable<ResponsesStreamChunk>,
-): AsyncGenerator<ResponsesStreamChunk, void, unknown> {
-  try {
-    yield* source
-  } catch (error) {
-    yield createResponsesErrorServerSentEventChunk(getErrorMessage(error))
-  }
+const createClientPreflightStream = async function* <T>(
+  source: AsyncIterable<T>,
+  clientSignal?: AbortSignal,
+): AsyncGenerator<T, void, unknown> {
+  if (clientSignal?.aborted) return
+  yield* source
 }
 
 export const buildResponsesWebSocketPayload = (
@@ -2095,8 +1598,6 @@ const getHeaderValue = (
 
   return match?.[1]
 }
-
-const encodePoolKeyPart = (value: string): string => encodeURIComponent(value)
 
 const createResponsesWebSocketStreamChunk = (
   data: string,
@@ -2135,24 +1636,6 @@ const createResponsesWebSocketStreamChunk = (
   }
 }
 
-const isTerminalResponsesStreamChunk = (chunk: { data?: string }): boolean => {
-  if (!chunk.data || chunk.data === "[DONE]") {
-    return false
-  }
-
-  try {
-    const parsed = JSON.parse(chunk.data) as { type?: unknown }
-    return (
-      parsed.type === "response.completed"
-      || parsed.type === "response.failed"
-      || parsed.type === "response.incomplete"
-      || parsed.type === "error"
-    )
-  } catch {
-    return false
-  }
-}
-
 const parseResponsesStreamEvent = (
   data: string | undefined,
 ): ResponseStreamEvent | null => {
@@ -2164,29 +1647,4 @@ const parseResponsesStreamEvent = (
   } catch {
     return null
   }
-}
-
-const createResponsesErrorServerSentEventChunk = (
-  message: string,
-): ResponsesStreamChunk => {
-  const errorEvent: ResponseErrorEvent = {
-    code: null,
-    message,
-    param: null,
-    sequence_number: 0,
-    type: "error",
-  }
-
-  return {
-    event: errorEvent.type,
-    data: JSON.stringify(errorEvent),
-  }
-}
-
-const getErrorMessage = (error: unknown): string => {
-  if (error instanceof Error && error.message) {
-    return error.message
-  }
-
-  return String(error)
 }

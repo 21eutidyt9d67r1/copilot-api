@@ -1,5 +1,10 @@
 export const FORCED_COPILOT_MODEL = "gpt-6-astra"
 
+// Preserve the local deployment policy by default; allow normal upstream
+// model routing for multi-provider deployments and compatibility verification.
+export const isForcedCopilotModelEnabled = (): boolean =>
+  process.env.COPILOT_FORCE_MODEL !== "0"
+
 const supportedReasoningEfforts = [
   "low",
   "medium",
