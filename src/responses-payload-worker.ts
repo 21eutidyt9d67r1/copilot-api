@@ -1,8 +1,8 @@
-import type { ResponsesPayload } from "./services/copilot/create-responses"
+import type { ResponsesPayload } from "./lib/types/responses"
 
 import { encode } from "gpt-tokenizer/encoding/o200k_base"
 
-import { limitResponsesWebSocketPayload } from "./services/copilot/create-responses"
+import { limitResponsesWebSocketPayload } from "./services/copilot/responses-payload-limit"
 
 interface PayloadWorkerScope {
   onmessage: ((event: MessageEvent<string>) => void) | null

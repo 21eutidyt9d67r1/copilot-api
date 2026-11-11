@@ -1,4 +1,6 @@
 import consola from "consola"
+
+import { assertGitHubCopilotEnabled } from "./github-copilot-provider"
 import { setTimeout as delay } from "node:timers/promises"
 
 import { isOpencodeOauthApp } from "~/lib/api-config"
@@ -10,18 +12,16 @@ import {
 import {
   readCodexCredentialStore,
   readGitHubToken,
-  removeCodexCredentials,
   withCodexAccountMutationLock,
   writeCodexCredentials,
   writeGitHubToken,
-  type CodexStoredAccount,
 } from "~/lib/credential-store"
 import {
   isCodexCredentialsExpired,
   refreshCodexCredentials,
   type CodexCredentials,
 } from "~/lib/oauth/codex"
-import { CODEX_API_BASE_URL } from "~/services/codex/create-responses"
+import { CODEX_API_BASE_URL } from "~/services/codex/constants"
 import {
   getCopilotToken,
   type GetCopilotTokenResponse,
@@ -32,17 +32,17 @@ import { pollAccessToken } from "~/services/github/poll-access-token"
 
 import { HTTPError } from "./error"
 import { state } from "./state"
+import { createOAuthAccountManager } from "./oauth-accounts"
+import type { OAuthAccountSummary } from "./types/oauth"
+import { PATHS } from "./paths"
 
 let copilotRefreshLoopController: AbortController | null = null
 let codexRefreshLoopController: AbortController | null = null
-let codexRefreshInFlight: Promise<CodexCredentials> | null = null
-let codexCredentialsPendingPersistence: CodexCredentials | null = null
+let codexRuntimeGeneration = 0
+const codexRefreshInFlight = new Map<string, Promise<CodexCredentials>>()
+const codexCredentialsPendingPersistence = new Map<string, CodexCredentials>()
 
-export interface CodexAccountSummary {
-  accountId: string
-  alias?: string
-  active: boolean
-}
+export type CodexAccountSummary = OAuthAccountSummary
 
 export interface PersistCodexCredentialsOptions {
   activateAccount?: boolean
@@ -50,6 +50,8 @@ export interface PersistCodexCredentialsOptions {
   enableProvider?: boolean
   insertIfMissing?: boolean
   syncProvider?: boolean
+  expectedRefreshToken?: string
+  runtimeGeneration?: number
 }
 
 interface CopilotUserIdentity {
@@ -84,6 +86,15 @@ export const stopCodexRefreshLoop = () => {
 
   codexRefreshLoopController.abort()
   codexRefreshLoopController = null
+}
+
+export const invalidateCodexRuntime = () => {
+  codexRuntimeGeneration++
+  stopCodexRefreshLoop()
+  state.codexAccessToken = undefined
+  state.codexRefreshToken = undefined
+  state.codexExpiresAt = undefined
+  state.codexAccountId = undefined
 }
 
 function applyCodexCredentials(credentials: CodexCredentials): void {
@@ -137,118 +148,26 @@ function getConfiguredCodexAccountId(): string | undefined {
   return getRawProviderConfig("codex")?.accountId?.trim() || undefined
 }
 
-function getPersistedCodexAccountId(): string | undefined {
-  return (
-    readEditableConfigFromDisk().providers?.codex?.accountId?.trim()
-    || undefined
-  )
-}
-
-function resolveActiveCodexAccountId(
-  accounts: Array<CodexStoredAccount>,
-  configuredAccountId: string | undefined = getConfiguredCodexAccountId(),
-): string | undefined {
-  return (
-    configuredAccountId
-    ?? (accounts.length === 1 ? accounts[0].accountId : undefined)
-  )
-}
-
-function normalizeCodexSelector(selector: string): string {
-  const normalizedSelector = selector.trim()
-  if (!normalizedSelector) {
-    throw new Error("Codex account selector must be a non-empty string")
-  }
-
-  return normalizedSelector
-}
-
-function findCodexAccount(
-  accounts: Array<CodexStoredAccount>,
-  selector: string,
-): CodexStoredAccount | undefined {
-  return (
-    accounts.find((candidate) => candidate.accountId === selector)
-    ?? accounts.find(
-      (candidate) => candidate.alias?.toLowerCase() === selector.toLowerCase(),
-    )
-  )
-}
-
-function toCodexAccountSummary(
-  account: CodexStoredAccount,
-  active: boolean,
-): CodexAccountSummary {
-  return {
-    accountId: account.accountId,
-    ...(account.alias ? { alias: account.alias } : {}),
-    active,
-  }
-}
-
-export async function getCodexAccounts(): Promise<Array<CodexAccountSummary>> {
-  return await withCodexAccountMutationLock(async () => {
-    const accounts = (await readCodexCredentialStore())?.accounts ?? []
-    const activeAccountId = resolveActiveCodexAccountId(
-      accounts,
-      getPersistedCodexAccountId(),
-    )
-
-    return accounts.map((account) =>
-      toCodexAccountSummary(account, account.accountId === activeAccountId),
-    )
-  })
-}
-
-export async function selectCodexAccount(
-  selector: string,
-): Promise<CodexAccountSummary> {
-  return await withCodexAccountMutationLock(async () => {
-    const normalizedSelector = normalizeCodexSelector(selector)
-    const accounts = (await readCodexCredentialStore())?.accounts ?? []
-    const account = findCodexAccount(accounts, normalizedSelector)
-    if (!account) {
-      throw new Error(`Codex account '${normalizedSelector}' was not found`)
-    }
-
-    syncCodexProviderConfig({ accountId: account.accountId })
-    return toCodexAccountSummary(account, true)
-  })
-}
-
-export async function removeCodexAccount(
-  selector: string,
-): Promise<CodexAccountSummary> {
-  return await withCodexAccountMutationLock(async () => {
-    const normalizedSelector = normalizeCodexSelector(selector)
-    const accounts = (await readCodexCredentialStore())?.accounts ?? []
-    const account = findCodexAccount(accounts, normalizedSelector)
-    if (!account) {
-      throw new Error(`Codex account '${normalizedSelector}' was not found`)
-    }
-
-    if (
-      account.accountId
-      === resolveActiveCodexAccountId(accounts, getPersistedCodexAccountId())
-    ) {
-      throw new Error(
-        `Codex account '${account.accountId}' is currently in use; switch to another account before removing it`,
-      )
-    }
-
-    const removedAccount = await removeCodexCredentials(account.accountId)
-    return toCodexAccountSummary(removedAccount, false)
-  })
-}
+const codexAccounts = createOAuthAccountManager({
+  provider: "codex",
+  label: "Codex",
+  credentialPath: () => PATHS.CODEX_CREDENTIAL_PATH,
+  selectAccount: (accountId) => syncCodexProviderConfig({ accountId }),
+})
+export const getCodexAccounts = codexAccounts.list
+export const selectCodexAccount = codexAccounts.select
+export const removeCodexAccount = codexAccounts.remove
 
 export async function persistCodexCredentials(
   credentials: CodexCredentials,
   options: PersistCodexCredentialsOptions = {},
 ): Promise<void> {
+  const generation = options.runtimeGeneration ?? codexRuntimeGeneration
   const persist = async (): Promise<void> => {
     await writeCodexCredentials(credentials, {
       alias: options.alias,
       insertIfMissing: options.insertIfMissing,
+      expectedRefreshToken: options.expectedRefreshToken,
     })
     if (options.syncProvider !== false) {
       syncCodexProviderConfig({
@@ -256,8 +175,20 @@ export async function persistCodexCredentials(
         enabled: options.enableProvider ? true : undefined,
       })
     }
-    applyCodexCredentials(credentials)
-    codexCredentialsPendingPersistence = null
+    if (
+      generation === codexRuntimeGeneration
+      && (options.syncProvider !== false
+        || getConfiguredCodexAccountId() === credentials.accountId)
+    ) {
+      applyCodexCredentials(credentials)
+    }
+    if (options.syncProvider !== false) {
+      for (const [key, pending] of codexCredentialsPendingPersistence) {
+        if (pending.accountId === credentials.accountId) {
+          codexCredentialsPendingPersistence.delete(key)
+        }
+      }
+    }
   }
 
   if (options.syncProvider === false) {
@@ -276,17 +207,23 @@ export interface CodexRefreshDependencies {
   ) => Promise<CodexCredentials>
 }
 
-const defaultCodexRefreshDependencies: CodexRefreshDependencies = {
-  getCurrentCredentials: getLoadedCodexCredentials,
-  // Refreshes may never re-create an account row. A server that was not
-  // restarted after switching accounts keeps refreshing its previous account,
-  // and inserting it again would undo a removal that already happened.
-  persistCodexCredentials: (credentials) =>
-    persistCodexCredentials(credentials, {
-      insertIfMissing: false,
-      syncProvider: false,
-    }),
-  refreshCodexCredentials,
+function createCodexRefreshDependencies(
+  credentials: CodexCredentials,
+): CodexRefreshDependencies {
+  const generation = codexRuntimeGeneration
+  return {
+    getCurrentCredentials: getLoadedCodexCredentials,
+    // Persist a rotated token for the old account, but never revive its
+    // runtime or overwrite a token family saved by a newer sign-in.
+    persistCodexCredentials: (refreshed) =>
+      persistCodexCredentials(refreshed, {
+        insertIfMissing: false,
+        syncProvider: false,
+        expectedRefreshToken: credentials.refreshToken,
+        runtimeGeneration: generation,
+      }),
+    refreshCodexCredentials,
+  }
 }
 
 /**
@@ -301,9 +238,30 @@ const defaultCodexRefreshDependencies: CodexRefreshDependencies = {
  */
 export function refreshCodexCredentialsOnce(
   credentials: CodexCredentials,
-  dependencies: CodexRefreshDependencies = defaultCodexRefreshDependencies,
+  dependencies?: CodexRefreshDependencies,
 ): Promise<CodexCredentials> {
-  const inFlight = codexRefreshInFlight
+  // Prefer a newer snapshot before choosing the single-flight key so callers
+  // with old snapshots still share a refresh of the same rotated token.
+  const current =
+    dependencies ?
+      dependencies.getCurrentCredentials()
+    : getLoadedCodexCredentials()
+  const rotated =
+    (
+      current
+      && current.accountId === credentials.accountId
+      && current.refreshToken !== credentials.refreshToken
+    ) ?
+      current
+    : null
+  const base = rotated ?? credentials
+  const refreshDependencies =
+    dependencies ?? createCodexRefreshDependencies(base)
+
+  // A new sign-in for the same account has a different refresh token and must
+  // not join a refresh or persistence retry from the previous sign-in.
+  const refreshKey = JSON.stringify([base.accountId, base.refreshToken])
+  const inFlight = codexRefreshInFlight.get(refreshKey)
   if (inFlight) {
     return inFlight
   }
@@ -312,43 +270,37 @@ export function refreshCodexCredentialsOnce(
     // A successful refresh may have rotated the upstream token before local
     // persistence failed. Retry writing that exact result instead of calling
     // the refresh endpoint again with the consumed token.
-    const pendingPersistence = codexCredentialsPendingPersistence
+    const pendingPersistence =
+      codexCredentialsPendingPersistence.get(refreshKey)
     if (pendingPersistence) {
-      await dependencies.persistCodexCredentials(pendingPersistence)
-      if (codexCredentialsPendingPersistence === pendingPersistence) {
-        codexCredentialsPendingPersistence = null
+      await refreshDependencies.persistCodexCredentials(pendingPersistence)
+      if (
+        codexCredentialsPendingPersistence.get(refreshKey)
+        === pendingPersistence
+      ) {
+        codexCredentialsPendingPersistence.delete(refreshKey)
       }
       return pendingPersistence
     }
-
-    // The caller's snapshot may predate a refresh triggered by someone else.
-    // Reusing that snapshot's token would fail and consume it, so prefer the
-    // rotated credentials in state and skip the call when they are still valid.
-    const current = dependencies.getCurrentCredentials()
-    const rotated =
-      current && current.refreshToken !== credentials.refreshToken ?
-        current
-      : null
 
     if (rotated && !isCodexCredentialsExpired(rotated)) {
       return rotated
     }
 
-    const base = rotated ?? credentials
-    const refreshed = await dependencies.refreshCodexCredentials(base)
-    codexCredentialsPendingPersistence = refreshed
-    await dependencies.persistCodexCredentials(refreshed)
-    if (codexCredentialsPendingPersistence === refreshed) {
-      codexCredentialsPendingPersistence = null
+    const refreshed = await refreshDependencies.refreshCodexCredentials(base)
+    codexCredentialsPendingPersistence.set(refreshKey, refreshed)
+    await refreshDependencies.persistCodexCredentials(refreshed)
+    if (codexCredentialsPendingPersistence.get(refreshKey) === refreshed) {
+      codexCredentialsPendingPersistence.delete(refreshKey)
     }
     return refreshed
   })()
 
-  codexRefreshInFlight = attempt
+  codexRefreshInFlight.set(refreshKey, attempt)
 
   const clearAttempt = () => {
-    if (codexRefreshInFlight === attempt) {
-      codexRefreshInFlight = null
+    if (codexRefreshInFlight.get(refreshKey) === attempt) {
+      codexRefreshInFlight.delete(refreshKey)
     }
   }
 
@@ -376,6 +328,7 @@ export const applyCopilotTokenResponse = (
 export const setupCopilotToken = async (
   dependencies: CopilotTokenDependencies = defaultCopilotTokenDependencies,
 ) => {
+  assertGitHubCopilotEnabled()
   if (isOpencodeOauthApp()) {
     if (!state.githubToken) throw new Error(`opencode token not found`)
 
@@ -416,6 +369,22 @@ export const setupCopilotToken = async (
 }
 
 export const setupCodexToken = async (): Promise<void> => {
+  // A config reload can supersede an initialization awaiting disk or OAuth.
+  // Re-resolve the current selection rather than returning stale credentials.
+  while (getRawProviderConfig("codex")?.enabled !== false) {
+    const generation = codexRuntimeGeneration
+    try {
+      await setupCodexTokenForGeneration(generation)
+    } catch (error) {
+      if (generation === codexRuntimeGeneration) throw error
+    }
+    if (generation === codexRuntimeGeneration) return
+  }
+}
+
+const setupCodexTokenForGeneration = async (
+  generation: number,
+): Promise<void> => {
   const configuredAccountId = getConfiguredCodexAccountId()
   const loadedCredentials = getLoadedCodexCredentials()
   if (
@@ -431,6 +400,7 @@ export const setupCodexToken = async (): Promise<void> => {
   let selectedAccountId = configuredAccountId
   if (!selectedAccountId) {
     store = await readCodexCredentialStore()
+    if (generation !== codexRuntimeGeneration) return
     if (!store || store.accounts.length === 0) {
       throw new Error(
         `Codex credentials not found. Run \`copilot-api auth login --provider codex\` first.`,
@@ -467,6 +437,7 @@ export const setupCodexToken = async (): Promise<void> => {
 
   if (!selectedLoadedCredentials) {
     store ??= await readCodexCredentialStore()
+    if (generation !== codexRuntimeGeneration) return
     if (!store || store.accounts.length === 0) {
       throw new Error(
         `Codex credentials not found. Run \`copilot-api auth login --provider codex\` first.`,
@@ -490,6 +461,8 @@ export const setupCodexToken = async (): Promise<void> => {
     consola.debug("Refreshing expired Codex credentials")
     nextCredentials = await refreshCodexCredentialsOnce(credentials)
   }
+
+  if (generation !== codexRuntimeGeneration) return
 
   applyCodexCredentials(nextCredentials)
   stopCodexRefreshLoop()
@@ -529,6 +502,28 @@ export const getRefreshPollDelayMs = (
   nowMs: number = Date.now(),
 ) => Math.min(Math.max(refreshAtMs - nowMs, 0), REFRESH_POLL_INTERVAL_MS)
 
+export const scheduleRefreshRetry = (
+  retryDelayMs: number,
+  nowMs: number = Date.now(),
+  randomUnit: number = Math.random(),
+): {
+  delayMs: number
+  nextRetryDelayMs: number
+  refreshAtMs: number
+} => {
+  const jitterUnit = Math.min(Math.max(randomUnit, 0), 0.999999)
+  const delayMs = Math.min(
+    retryDelayMs + Math.floor(jitterUnit * RETRY_REFRESH_JITTER_MS),
+    MAX_RETRY_REFRESH_DELAY_MS,
+  )
+
+  return {
+    delayMs,
+    nextRetryDelayMs: Math.min(retryDelayMs * 2, MAX_RETRY_REFRESH_DELAY_MS),
+    refreshAtMs: nowMs + delayMs,
+  }
+}
+
 const runCopilotRefreshLoop = async (
   refreshIn: number,
   signal: AbortSignal,
@@ -548,6 +543,7 @@ const runCopilotRefreshLoop = async (
 
     try {
       const response = await dependencies.getCopilotToken()
+      if (signal.aborted) return
       applyCopilotTokenResponse(response)
       refreshAtMs = getRefreshDeadlineMs(response.refresh_in)
       retryDelayMs = RETRY_REFRESH_DELAY_MS
@@ -557,14 +553,11 @@ const runCopilotRefreshLoop = async (
       }
     } catch (error) {
       consola.error("Failed to refresh Copilot token:", error)
-      const delayMs = Math.min(
-        retryDelayMs + Math.floor(Math.random() * RETRY_REFRESH_JITTER_MS),
-        MAX_RETRY_REFRESH_DELAY_MS,
-      )
-      refreshAtMs = Date.now() + delayMs
-      retryDelayMs = Math.min(retryDelayMs * 2, MAX_RETRY_REFRESH_DELAY_MS)
+      const retry = scheduleRefreshRetry(retryDelayMs)
+      refreshAtMs = retry.refreshAtMs
+      retryDelayMs = retry.nextRetryDelayMs
       consola.warn(
-        `Retrying Copilot token refresh in ${Math.round(delayMs / 1000)}s`,
+        `Retrying Copilot token refresh in ${Math.round(retry.delayMs / 1000)}s`,
       )
     }
   }
@@ -575,6 +568,7 @@ const runCodexRefreshLoop = async (signal: AbortSignal) => {
     (state.codexExpiresAt ?? Date.now()) - EARLY_REFRESH_BUFFER_MS,
     Date.now(),
   )
+  let retryDelayMs = RETRY_REFRESH_DELAY_MS
 
   while (!signal.aborted) {
     const expiresAt = state.codexExpiresAt
@@ -602,12 +596,15 @@ const runCodexRefreshLoop = async (signal: AbortSignal) => {
         credentials.expiresAt - EARLY_REFRESH_BUFFER_MS,
         Date.now(),
       )
+      retryDelayMs = RETRY_REFRESH_DELAY_MS
       consola.debug("Codex credentials refreshed")
     } catch (error) {
       consola.error("Failed to refresh Codex credentials:", error)
-      refreshAtMs = Date.now() + RETRY_REFRESH_DELAY_MS
+      const retry = scheduleRefreshRetry(retryDelayMs)
+      refreshAtMs = retry.refreshAtMs
+      retryDelayMs = retry.nextRetryDelayMs
       consola.warn(
-        `Retrying Codex token refresh in ${RETRY_REFRESH_DELAY_MS / 1000}s`,
+        `Retrying Codex token refresh in ${Math.round(retry.delayMs / 1000)}s`,
       )
     }
   }

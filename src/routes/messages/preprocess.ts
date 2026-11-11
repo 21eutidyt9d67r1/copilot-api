@@ -10,6 +10,7 @@ import {
   compactTextOnlyGuard,
   type CompactType,
 } from "~/lib/compact"
+import { isClaudeUserAgent } from "~/lib/claude-models"
 import { getReasoningEffortForModel } from "~/lib/config"
 import { normalizeSdkModelId } from "~/lib/models"
 
@@ -31,7 +32,6 @@ import type {
 export const TOOL_REFERENCE_TURN_BOUNDARY = "Tool loaded."
 const SYSTEM_REMINDER_START = "<system-reminder>"
 const SYSTEM_REMINDER_END = "</system-reminder>"
-const SUBAGENT_START_HOOK_ADDITIONAL_PREFIX = "SubagentStart hook additional"
 export const claudeAutoModelSystemPromptStart =
   "You are a security monitor for autonomous AI coding agents."
 export const claudeAutoModelStopSequence = "</block>"
@@ -72,47 +72,19 @@ const ensureSystemReminderText = (text: string): string => {
   return `${SYSTEM_REMINDER_START}\n${text.trim()}\n${SYSTEM_REMINDER_END}`
 }
 
-const normalizeSystemStringForMerge = (
-  text: string,
-): string | Array<AnthropicTextBlock> => {
-  if (!text.startsWith(SUBAGENT_START_HOOK_ADDITIONAL_PREFIX)) {
-    return ensureSystemReminderText(text)
-  }
-
-  const lineBreakMatch = /\r?\n/.exec(text)
-  if (!lineBreakMatch) {
-    return [createTextBlock(ensureSystemReminderText(text))]
-  }
-
-  const firstLine = text.slice(0, lineBreakMatch.index)
-  const rest = text.slice(lineBreakMatch.index + lineBreakMatch[0].length)
-  return [
-    createTextBlock(ensureSystemReminderText(firstLine)),
-    ...(rest.length > 0 ?
-      [createTextBlock(ensureSystemReminderText(rest))]
-    : []),
-  ]
-}
-
 const normalizeSystemContentForMerge = (
   content: string | Array<AnthropicTextBlock>,
 ): string | Array<AnthropicTextBlock> => {
   if (typeof content === "string") {
-    return normalizeSystemStringForMerge(content)
+    return content.length > 0 ? ensureSystemReminderText(content) : []
   }
 
-  return content.flatMap((block) => {
-    const normalized = normalizeSystemStringForMerge(block.text)
-    if (typeof normalized === "string") {
-      return [{ ...block, text: normalized }]
-    }
-
-    return normalized.map((normalizedBlock, index) =>
-      index === normalized.length - 1 ?
-        { ...block, text: normalizedBlock.text }
-      : normalizedBlock,
-    )
-  })
+  return content
+    .filter((block) => block.type === "text" && block.text.length > 0)
+    .map((block) => ({
+      ...block,
+      text: ensureSystemReminderText(block.text),
+    }))
 }
 
 const toSystemTextBlocks = (
@@ -199,12 +171,17 @@ export const normalizeClaudeCodeBillingHeaderInSystem = (
   )
 }
 
+const supportsMidSystemMessages = (model: string): boolean =>
+  model.startsWith("gpt")
+  || model.startsWith("codex")
+  || model.startsWith("claude")
+
 export const normalizeSystemMessages = (
   payload: AnthropicMessagesPayload,
 ): void => {
   normalizeClaudeCodeBillingHeaderInSystem(payload)
 
-  if (payload.model.startsWith("gpt") || payload.model.startsWith("codex")) {
+  if (supportsMidSystemMessages(payload.model)) {
     return
   }
 
@@ -218,6 +195,9 @@ export const normalizeSystemMessages = (
   for (const message of payload.messages) {
     if (message.role === "system") {
       const normalizedContent = normalizeSystemContentForMerge(message.content)
+      if (normalizedContent.length === 0) {
+        continue
+      }
       const previousMessage = normalizedMessages.at(-1)
       if (previousMessage?.role === "user") {
         prependSystemContentToUserMessage(previousMessage, normalizedContent)
@@ -386,6 +366,20 @@ export const getCompactType = (
   }
 
   return 0
+}
+
+export const applyClaudeNoToolsEffort = (
+  payload: AnthropicMessagesPayload,
+  userAgent: string | undefined,
+): void => {
+  if (!isClaudeUserAgent(userAgent) || (payload.tools?.length ?? 0) > 0) {
+    return
+  }
+
+  payload.output_config = {
+    ...payload.output_config,
+    effort: "low",
+  }
 }
 
 /**
@@ -909,6 +903,18 @@ const filterAssistantThinkingBlocks = (
   }
 }
 
+export const appendClaudeContinuationMessage = (
+  payload: AnthropicMessagesPayload,
+): void => {
+  const lastMessage = payload.messages.at(-1)
+  if (payload.model.includes("claude") && lastMessage?.role === "assistant") {
+    payload.messages.push({
+      role: "user",
+      content: [{ type: "text", text: "Please continue." }],
+    })
+  }
+}
+
 export const prepareMessagesApiPayload = (
   payload: AnthropicMessagesPayload,
   selectedModel?: Model,
@@ -951,6 +957,7 @@ export const prepareMessagesApiPayload = (
         | "max"
     }
     payload.output_config = {
+      ...payload.output_config,
       effort: effort,
     }
   }

@@ -17,11 +17,7 @@ import {
 import { getUpstreamTransportConfig } from "~/lib/config"
 import { logCopilotRateLimits } from "~/lib/copilot-rate-limit"
 import { HTTPError } from "~/lib/error"
-import {
-  FORCED_COPILOT_MODEL,
-  FORCED_COPILOT_REASONING_EFFORT,
-  isForcedCopilotModelEnabled,
-} from "~/lib/forced-copilot-model"
+import { setPluginRequestActualModel } from "~/lib/request-context"
 import { state } from "~/lib/state"
 import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
 
@@ -36,11 +32,6 @@ export const createChatCompletions = async (
   },
 ) => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
-
-  if (isForcedCopilotModelEnabled()) {
-    payload.model = FORCED_COPILOT_MODEL
-    payload.reasoning_effort = FORCED_COPILOT_REASONING_EFFORT
-  }
 
   const enableVision = payload.messages.some(
     (x) =>
@@ -76,6 +67,7 @@ export const createChatCompletions = async (
   consola.log(`<-- model: ${payload.model}`)
 
   const transportConfig = getUpstreamTransportConfig()
+  setPluginRequestActualModel(payload.model)
   const response = await fetchUpstreamWithLifecycle(
     `${copilotBaseUrl(state)}/chat/completions`,
     {

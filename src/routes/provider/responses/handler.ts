@@ -6,12 +6,17 @@ import { logCodexRateLimitsEvent } from "~/lib/codex-rate-limit"
 import {
   type ModelConfig,
   type ProviderType,
-  resolveEffectiveProviderType,
+  resolveProviderConfigForModel,
 } from "~/lib/config"
 import { HTTPError } from "~/lib/error"
+import { recordResponsesFirstToken } from "~/lib/first-token"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { resolveProviderConfig } from "~/lib/provider-resolver"
 import { requestContext } from "~/lib/request-context"
+import {
+  readResponsesStreamEvent,
+  type ResponsesStreamChunk,
+} from "~/lib/responses-stream-event"
 import { writeSSEIfConnected } from "~/lib/sse"
 import {
   createProviderTokenUsageRecorder,
@@ -21,12 +26,17 @@ import {
 import { isResponsesStream } from "~/lib/utils"
 import { isCodexUserAgent } from "~/routes/models/codex-models"
 import {
+  applyDefaultReasoningSummary,
   applyResponsesApiContextManagement,
   compactInputByLatestCompaction,
   filterReasoningForTransport,
 } from "~/routes/responses/utils"
 import { handleResponsesViaMessages } from "~/routes/responses/messages-handler"
-import { normalizeProviderResponsesReasoningEffort } from "~/routes/provider/utils"
+import { getCodexTaskTitleModel } from "~/routes/responses/task-title"
+import {
+  forwardProviderResponseHeaders,
+  normalizeProviderResponsesReasoningEffort,
+} from "~/routes/provider/utils"
 
 import type {
   ResponsesPayload,
@@ -34,7 +44,10 @@ import type {
   ResponseStreamEvent,
   ResponsesStream,
 } from "~/lib/types/responses"
-import { forwardCodexResponses } from "~/services/codex/create-responses"
+import {
+  forwardCodexResponses,
+  resolveCodexResponsesTransport,
+} from "~/services/codex/create-responses"
 import { getModels as getCodexModels } from "~/services/codex/get-models"
 import { createResponsesSafeStream } from "~/services/responses-websocket-helpers"
 import { createResponsesHttpEventStream } from "~/services/responses-http"
@@ -59,14 +72,24 @@ export async function handleProviderResponsesForProvider(
   },
 ): Promise<Response> {
   const { payload, provider } = options
+  const taskTitleModel = getCodexTaskTitleModel(
+    c.req.header("user-agent"),
+    payload.input,
+    provider,
+  )
+  if (taskTitleModel) payload.model = taskTitleModel
+  const publicModel = taskTitleModel ?? options.publicModel ?? payload.model
 
   debugJson(logger, "Responses request payload:", {
     payload,
     provider,
   })
 
-  const providerConfig =
+  const configuredProvider =
     await providerResponsesHandlerDependencies.resolveProviderConfig(provider)
+  const providerConfig =
+    configuredProvider
+    && resolveProviderConfigForModel(configuredProvider, payload.model)
   if (!providerConfig) {
     return c.json(
       {
@@ -79,10 +102,7 @@ export async function handleProviderResponsesForProvider(
     )
   }
 
-  const effectiveType = resolveEffectiveProviderType(
-    providerConfig,
-    payload.model,
-  )
+  const effectiveType = providerConfig.type
   const normalizedReasoningEffort = normalizeProviderResponsesReasoningEffort(
     payload,
     providerConfig,
@@ -97,7 +117,7 @@ export async function handleProviderResponsesForProvider(
     filterReasoningForTransport(payload, true)
     return await handleResponsesViaMessages(c, {
       payload,
-      publicModel: options.publicModel ?? payload.model,
+      publicModel,
       targetModel: `${provider}/${payload.model}`,
     })
   }
@@ -115,6 +135,7 @@ export async function handleProviderResponsesForProvider(
   }
 
   filterReasoningForTransport(payload, false)
+  applyDefaultReasoningSummary(payload)
 
   const model =
     providerConfig.name === "codex" ?
@@ -142,11 +163,24 @@ export async function handleProviderResponsesForProvider(
   const modelConfig = providerConfig.models?.[payload.model]
 
   if (providerConfig.name === "codex") {
+    const transport = resolveCodexResponsesTransport()
+    const streamAbort =
+      payload.stream && transport === "websocket" ?
+        new AbortController()
+      : undefined
     const upstreamResponse = await forwardCodexResponses(
       payload,
       c.req.raw.headers,
       providerConfig.baseUrl,
-      { clientSignal: c.req.raw.signal },
+      {
+        clientSignal:
+          streamAbort ?
+            AbortSignal.any([c.req.raw.signal, streamAbort.signal])
+          : c.req.raw.signal,
+        onResponseHeaders: (headers) =>
+          forwardProviderResponseHeaders(c, headers),
+        transport,
+      },
     )
     const recordUsage = createProviderResponsesUsageRecorder(
       payload,
@@ -160,6 +194,7 @@ export async function handleProviderResponsesForProvider(
         normalizeCodex: true,
         provider,
         recordUsage,
+        streamAbort,
       })
     }
 
@@ -210,7 +245,11 @@ const shouldFallbackToMessages = (
   modelId: string,
   effectiveType: ProviderType,
 ): boolean => {
-  if (effectiveType === "anthropic" || effectiveType === "openai-compatible") {
+  if (
+    effectiveType === "anthropic"
+    || effectiveType === "openai-compatible"
+    || effectiveType === "google"
+  ) {
     return true
   }
 
@@ -236,6 +275,7 @@ const createProviderResponsesUsageRecorder = (
     pricing: modelConfig?.pricing,
     pricingCurrency,
     providerName: provider,
+    serviceTier: payload.service_tier,
     sessionId: sessionAffinity ?? "",
   })
 }
@@ -247,6 +287,7 @@ const streamProviderResponses = async (
     normalizeCodex: boolean
     provider: string
     recordUsage: (usage: UsageTokens) => void
+    streamAbort?: AbortController
   },
 ): Promise<Response> => {
   const iterator = upstreamResponse[Symbol.asyncIterator]()
@@ -260,50 +301,39 @@ const streamProviderResponses = async (
   }
 
   const firstChunk = firstResult.value
-  if (firstChunk.data && firstChunk.data !== "[DONE]") {
-    const event = parseProviderResponsesStreamEvent(firstChunk.data, {
-      normalizeCodex: false,
-      provider: options.provider,
-    })
-    if (event?.type === "error") {
-      const errorEvent = event
-      const statusCode = errorEvent.status_code ?? 500
-      await iterator.return?.()
-      return c.json(
-        {
-          error: {
-            message: errorEvent.message,
-            ...errorEvent.error,
-          },
+  const firstEvent = parseProviderResponsesStreamEvent(
+    firstChunk,
+    options.provider,
+  )
+  if (firstEvent?.type === "error") {
+    const statusCode = firstEvent.status_code ?? 500
+    await iterator.return?.()
+    return c.json(
+      {
+        error: {
+          message: firstEvent.message,
+          ...firstEvent.error,
         },
-        statusCode as ContentfulStatusCode,
-        errorEvent.headers ?? undefined,
-      )
-    }
+      },
+      statusCode as ContentfulStatusCode,
+      firstEvent.headers ?? undefined,
+    )
   }
 
   return streamSSE(c, async (stream) => {
+    stream.onAbort(() => options.streamAbort?.abort())
     let usage: UsageTokens = {}
 
-    const writeChunk = async (chunk: typeof firstChunk) => {
+    const writeChunk = async (
+      chunk: ResponsesStreamChunk,
+      event = parseProviderResponsesStreamEvent(chunk, options.provider),
+    ) => {
       debugJson(logger, "Responses stream chunk:", chunk)
-      let responseChunk = chunk
-      let event: ResponseStreamEvent | null = null
-
-      if (chunk.data && chunk.data !== "[DONE]") {
-        event = parseProviderResponsesStreamEvent(chunk.data, {
-          normalizeCodex: options.normalizeCodex,
-          provider: options.provider,
-        })
-        if (event && options.normalizeCodex) {
-          responseChunk = {
-            ...chunk,
-            data: JSON.stringify(event),
-            event: event.type,
-          }
-        }
+      if (options.normalizeCodex) {
+        logCodexRateLimitsEvent(event)
       }
 
+      recordResponsesFirstToken(event)
       if (event) {
         const nextUsage = getResponsesStreamEventUsage(event)
         if (nextUsage) {
@@ -311,14 +341,18 @@ const streamProviderResponses = async (
         }
       }
 
-      await writeSSEIfConnected(stream, {
-        data: responseChunk.data ?? "",
-        event: responseChunk.event,
-      })
+      await writeSSEIfConnected(
+        stream,
+        {
+          data: chunk.data ?? "",
+          event: options.normalizeCodex && event ? event.type : chunk.event,
+        },
+        event?.type,
+      )
     }
 
     try {
-      await writeChunk(firstChunk)
+      await writeChunk(firstChunk, firstEvent)
 
       for await (const chunk of {
         [Symbol.asyncIterator]: () => iterator,
@@ -333,22 +367,15 @@ const streamProviderResponses = async (
 }
 
 const parseProviderResponsesStreamEvent = (
-  data: string,
-  options: {
-    normalizeCodex: boolean
-    provider: string
-  },
+  chunk: ResponsesStreamChunk,
+  provider: string,
 ): ResponseStreamEvent | null => {
   try {
-    const parsed = JSON.parse(data) as ResponseStreamEvent
-    if (options.normalizeCodex) {
-      logCodexRateLimitsEvent(parsed)
-    }
-    return parsed
+    return readResponsesStreamEvent(chunk)
   } catch (error) {
     logger.error("provider.responses.parse_chunk_error", {
-      provider: options.provider,
-      data,
+      provider,
+      data: chunk.data,
       error,
     })
     return null

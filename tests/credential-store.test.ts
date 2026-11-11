@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -12,6 +12,7 @@ import {
   readCodexCredentials,
   readGitHubTokenFromEnv,
   removeCodexCredentials,
+  withCredentialFileLock,
   writeCodexCredentials,
   writeGitHubToken,
 } from "~/lib/credential-store"
@@ -47,7 +48,7 @@ function listTemporaryFiles(filePath: string): Array<string> {
     )
 }
 
-async function getRejectedError(operation: Promise<void>): Promise<Error> {
+async function getRejectedError(operation: Promise<unknown>): Promise<Error> {
   try {
     await operation
   } catch (error) {
@@ -71,6 +72,7 @@ async function waitForFiles(filePaths: Array<string>): Promise<void> {
 }
 
 afterEach(() => {
+  mock.restore()
   fs.fsyncSync = originalFsyncSync
   PATHS.GITHUB_TOKEN_PATH = originalGitHubTokenPath
   PATHS.CODEX_CREDENTIAL_PATH = originalCodexCredentialPath
@@ -81,121 +83,132 @@ afterEach(() => {
   }
 })
 
-describe("local CLI credential compatibility", () => {
-  test("imports a CLI account into the upstream account-store shape without writing it", async () => {
-    const { codexCredentialPath } = useTempCredentialPaths()
-    const token = `header.${Buffer.from(JSON.stringify({ exp: 2000000000 })).toString("base64url")}.signature`
+describe("credential store atomic writes", () => {
+  test("uses CLI credentials only when the Codex gateway store is empty", async () => {
+    useTempCredentialPaths()
+    const accessToken = `header.${Buffer.from(JSON.stringify({ exp: 2_000_000_000 })).toString("base64url")}.signature`
     fs.writeFileSync(
       PATHS.CODEX_CLI_CREDENTIAL_PATH,
       JSON.stringify({
         tokens: {
-          access_token: token,
-          refresh_token: "test-refresh",
-          account_id: "local-cli",
+          access_token: accessToken,
+          refresh_token: "cli-refresh",
+          account_id: "cli-account",
         },
       }),
     )
-    expect(await readCodexCredentials("local-cli")).toMatchObject({
-      accessToken: token,
-      refreshToken: "test-refresh",
-      accountId: "local-cli",
-      expiresAt: 2000000000000,
+    expect(await readCodexCredentials()).toEqual({
+      accessToken,
+      refreshToken: "cli-refresh",
+      accountId: "cli-account",
+      expiresAt: 2_000_000_000_000,
     })
-    expect(await readCodexCredentials("another-account")).toBeNull()
-    expect(fs.existsSync(codexCredentialPath)).toBe(false)
+    await writeCodexCredentials({
+      accessToken: "gateway",
+      refreshToken: "gateway-refresh",
+      accountId: "cli-account",
+      expiresAt: 123,
+    })
+    expect((await readCodexCredentials())?.accessToken).toBe("gateway")
   })
 
-  test("reports invalid CLI JSON without exposing its contents", async () => {
-    useTempCredentialPaths()
-    fs.writeFileSync(PATHS.CODEX_CLI_CREDENTIAL_PATH, "{invalid")
-    const error = await getRejectedError(readCodexCredentials().then(() => {}))
-    expect(error.message).toContain(
-      "Codex CLI credentials file is not valid JSON",
-    )
-  })
-
-  for (const candidate of [
-    null,
-    {},
-    { tokens: "invalid" },
-    { tokens: {} },
-    {
-      tokens: {
-        access_token: "no-payload",
-        refresh_token: "test",
-        account_id: "local",
-      },
-    },
-    {
-      tokens: {
-        access_token: "head.bad.signature",
-        refresh_token: "test",
-        account_id: "local",
-      },
-    },
-    {
-      tokens: {
-        access_token: `head.${Buffer.from("{}").toString("base64url")}.sig`,
-        refresh_token: "test",
-        account_id: "local",
-      },
-    },
-  ]) {
-    test(`rejects malformed CLI credential shape ${JSON.stringify(candidate)}`, async () => {
+  test.each([
+    "not-json",
+    "{}",
+    '{"tokens":{"access_token":"invalid","refresh_token":"refresh","account_id":"account"}}',
+  ])(
+    "reports malformed CLI credentials rather than silently ignoring them: %s",
+    async (contents) => {
       useTempCredentialPaths()
-      fs.writeFileSync(
-        PATHS.CODEX_CLI_CREDENTIAL_PATH,
-        JSON.stringify(candidate),
-      )
-      const error = await getRejectedError(
-        readCodexCredentials().then(() => {}),
-      )
-      expect(error.message).toContain(
-        "Codex CLI credentials file is missing required fields",
-      )
-    })
-  }
-})
+      fs.writeFileSync(PATHS.CODEX_CLI_CREDENTIAL_PATH, contents)
+      const error = await getRejectedError(readCodexCredentials())
+      expect(error.message).toContain("Codex CLI")
+    },
+  )
 
-describe("credential store atomic writes", () => {
-  for (const code of ["EPERM", "EACCES"]) {
-    test.skipIf(process.platform !== "win32")(
-      `retries transient Windows lock reads (${code})`,
-      async () => {
+  if (process.platform === "win32") {
+    test.each(["EPERM", "EACCES"])(
+      "waits safely when inspecting a contended Windows lock fails with %s",
+      async (code) => {
         const { codexCredentialPath } = useTempCredentialPaths()
-        const lockPath = `${codexCredentialPath}.lock`
-        fs.writeFileSync(
-          lockPath,
-          JSON.stringify({
-            pid: process.pid,
-            createdAt: Date.now(),
-            owner: "test-writer",
-          }),
+        const held = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const inspected = Promise.withResolvers<void>()
+        const holder = withCredentialFileLock(codexCredentialPath, async () => {
+          held.resolve()
+          await release.promise
+        })
+        await held.promise
+        spyOn(fs.promises, "readFile").mockImplementationOnce(
+          (): Promise<never> => {
+            inspected.resolve()
+            return Promise.reject(
+              Object.assign(new Error("Lock contention"), { code }),
+            )
+          },
         )
-        const readSpy = spyOn(fs.promises, "readFile").mockRejectedValueOnce(
-          Object.assign(new Error("transient lock sharing violation"), {
-            code,
-          }),
-        )
-        const timer = setTimeout(() => fs.unlinkSync(lockPath), 25)
-        try {
-          await writeCodexCredentials({
-            accountId: "retry-account",
-            accessToken: "test-access",
-            refreshToken: "test-refresh",
-            expiresAt: 123,
-          })
-          expect((await readCodexCredentials())?.accountId).toBe(
-            "retry-account",
-          )
-          expect(fs.existsSync(lockPath)).toBe(false)
-        } finally {
-          clearTimeout(timer)
-          readSpy.mockRestore()
+        const credentials = {
+          accountId: "account-id",
+          accessToken: "access-token",
+          refreshToken: "refresh-token",
+          expiresAt: 123,
         }
+        const writer = writeCodexCredentials(credentials)
+        try {
+          await inspected.promise
+          expect(fs.existsSync(`${codexCredentialPath}.lock`)).toBe(true)
+        } finally {
+          release.resolve()
+        }
+        await Promise.all([holder, writer])
+        expect(await readCodexCredentials()).toEqual(credentials)
+        expect(fs.existsSync(`${codexCredentialPath}.lock`)).toBe(false)
       },
     )
   }
+
+  test("does not overwrite a newer sign-in with an old refresh result", async () => {
+    useTempCredentialPaths()
+    const fresh = {
+      accountId: "same-account",
+      accessToken: "new-signin-access",
+      refreshToken: "new-signin-refresh",
+      expiresAt: 123,
+    }
+    await writeCodexCredentials(fresh)
+    await writeCodexCredentials(
+      {
+        ...fresh,
+        accessToken: "old-rotated-access",
+        refreshToken: "old-rotated-refresh",
+      },
+      { insertIfMissing: false, expectedRefreshToken: "old-refresh" },
+    )
+    expect(await readCodexCredentials(fresh.accountId)).toEqual(fresh)
+  })
+
+  test("writes a matching refresh and allows retrying the same rotated result", async () => {
+    useTempCredentialPaths()
+    const old = {
+      accountId: "same-account",
+      accessToken: "old-access",
+      refreshToken: "old-refresh",
+      expiresAt: 123,
+    }
+    const rotated = {
+      ...old,
+      accessToken: "rotated-access",
+      refreshToken: "rotated-refresh",
+    }
+    await writeCodexCredentials(old)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await writeCodexCredentials(rotated, {
+        insertIfMissing: false,
+        expectedRefreshToken: old.refreshToken,
+      })
+      expect(await readCodexCredentials(old.accountId)).toEqual(rotated)
+    }
+  })
 
   test("writes GitHub and Codex credentials with protected permissions", async () => {
     const { githubTokenPath, codexCredentialPath } = useTempCredentialPaths()
@@ -233,9 +246,9 @@ describe("credential store atomic writes", () => {
     }
     const oldContent = `${JSON.stringify(oldCredentials, null, 2)}\n`
     fs.writeFileSync(codexCredentialPath, oldContent, "utf8")
-    fs.fsyncSync = (() => {
+    fs.fsyncSync = () => {
       throw new Error("forced credential fsync failure")
-    }) as typeof fs.fsyncSync
+    }
 
     const error = await getRejectedError(
       writeCodexCredentials({

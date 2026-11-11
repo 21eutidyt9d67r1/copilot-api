@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 
-import type { ResponsesResult } from "~/lib/types/responses"
+import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
 
 type ListenerEvent = {
   data?: unknown
@@ -16,9 +19,7 @@ type MockWebSocketInit = {
 }
 
 const originalClearTimeout = globalThis.clearTimeout
-const originalFetch = globalThis.fetch
 const originalSetTimeout = globalThis.setTimeout
-const originalDateNow = Date.now
 const proxyEnvKeys = [
   "http_proxy",
   "HTTP_PROXY",
@@ -45,6 +46,9 @@ class MockWebSocket {
   static readonly OPEN = 1
   static readonly CLOSING = 2
   static readonly CLOSED = 3
+  static continuationError: { code: string; param?: string } | null = null
+  static rejection: { message: string; remaining: number } | null = null
+  static errorAfterCreated = false
   static autoComplete = true
   static closeAfterComplete = false
   static failOpen = false
@@ -91,8 +95,38 @@ class MockWebSocket {
     this.sent.push(data)
 
     if (MockWebSocket.autoComplete) {
+      const payload = JSON.parse(data) as ResponsesPayload & { type?: string }
+      if (payload.type === "response.interrupt") return
       originalSetTimeout(() => {
-        this.completeLatestResponse()
+        if (MockWebSocket.rejection && MockWebSocket.rejection.remaining > 0) {
+          MockWebSocket.rejection.remaining -= 1
+          if (MockWebSocket.errorAfterCreated) {
+            this.emitMessage(JSON.stringify({ type: "response.created" }))
+          }
+          this.emitMessage(
+            JSON.stringify({
+              type: "error",
+              error: {
+                code: "invalid_request_error",
+                message: MockWebSocket.rejection.message,
+              },
+            }),
+          )
+          return
+        }
+        if (payload.previous_response_id && MockWebSocket.continuationError) {
+          if (MockWebSocket.errorAfterCreated)
+            this.emitMessage(JSON.stringify({ type: "response.created" }))
+          this.emitMessage(
+            JSON.stringify({
+              type: "error",
+              error: {
+                ...MockWebSocket.continuationError,
+                message: "continuation unavailable",
+              },
+            }),
+          )
+        } else this.completeLatestResponse()
       }, 0)
     }
   }
@@ -125,6 +159,18 @@ class MockWebSocket {
     }
 
     const parsed = JSON.parse(latestSent) as { model: string }
+    if (parsed.model === "gpt-continuation") {
+      for (const [outputIndex, item] of continuationOutput.entries()) {
+        this.emitMessage(
+          JSON.stringify({
+            type: "response.output_item.done",
+            sequence_number: outputIndex + 1,
+            output_index: outputIndex,
+            item,
+          }),
+        )
+      }
+    }
     this.emit("message", {
       data: JSON.stringify({
         response: createResponsesResult(
@@ -169,6 +215,7 @@ class MockProxyAgent extends MockAgent {
 
 const setGlobalDispatcherMock = mock((_dispatcher: unknown) => {})
 const actualUndici = await import("undici")
+const originalWebSocket = globalThis.WebSocket
 
 await mock.module("undici", () => ({
   ...actualUndici,
@@ -179,6 +226,8 @@ await mock.module("undici", () => ({
 }))
 
 const { state } = await import("~/lib/state")
+const { getConfig, invalidateConfigCache } = await import("~/lib/config")
+const { PATHS } = await import("~/lib/paths")
 const { createResponses } = await import("~/services/copilot/create-responses")
 const {
   createPooledWebSocketStream,
@@ -186,11 +235,13 @@ const {
   ResponsesWebSocketOpenTimeoutError,
   WebSocketMessageBuffer,
 } = await import("~/services/responses-websocket")
-const { createResponsesSafeStream } = await import(
-  "~/services/responses-websocket-helpers"
-)
-const { closeResponsesWebSocketBinding } = await import(
-  "../src/services/copilot/create-responses"
+const {
+  createResponsesSafeStream,
+  decodeResponsesWebSocketChunk,
+  getResponsesStreamTerminalDisposition,
+} = await import("~/services/responses-websocket-helpers")
+const { createContinuableResponsesWebSocketStream } = await import(
+  "~/services/responses-websocket-continuation"
 )
 
 const originalState = {
@@ -200,6 +251,9 @@ const originalState = {
   vsCodeDeviceId: state.vsCodeDeviceId,
   vsCodeVersion: state.vsCodeVersion,
 }
+const { requestContext } = await import("~/lib/request-context")
+const originalConfigPath = PATHS.CONFIG_PATH
+let configDir: string
 
 const createResponsesResult = (
   model: string,
@@ -213,7 +267,14 @@ const createResponsesResult = (
   metadata: null,
   model,
   object: "response",
-  output: [],
+  output:
+    model === "gpt-continuation" ?
+      continuationOutput.map((item) =>
+        item.type === "reasoning" ?
+          { ...item, encrypted_content: "completed-cipher" }
+        : item,
+      )
+    : [],
   output_text: "",
   parallel_tool_calls: false,
   status: "completed",
@@ -225,7 +286,17 @@ const createResponsesResult = (
 })
 
 beforeEach(() => {
+  configDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "responses-websocket-config-"),
+  )
+  PATHS.CONFIG_PATH = path.join(configDir, "config.json")
+  fs.writeFileSync(PATHS.CONFIG_PATH, "{}")
+  invalidateConfigCache()
+  globalThis.WebSocket = MockWebSocket as unknown as typeof globalThis.WebSocket
   MockWebSocket.autoComplete = true
+  MockWebSocket.continuationError = null
+  MockWebSocket.rejection = null
+  MockWebSocket.errorAfterCreated = false
   MockWebSocket.closeAfterComplete = false
   MockWebSocket.failOpen = false
   MockWebSocket.failOpenEvent = null
@@ -240,6 +311,10 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  PATHS.CONFIG_PATH = originalConfigPath
+  invalidateConfigCache()
+  fs.rmSync(configDir, { recursive: true, force: true })
+  globalThis.WebSocket = originalWebSocket
   MockWebSocket.autoComplete = true
   MockWebSocket.closeAfterComplete = false
   MockWebSocket.failOpen = false
@@ -260,8 +335,130 @@ afterEach(() => {
   ).clearTimeout = originalClearTimeout
   ;(globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout =
     originalSetTimeout
-  Date.now = originalDateNow
-  globalThis.fetch = originalFetch
+})
+
+test.each([false, true])(
+  "Responses websocket only retries encrypted-output rejection before response starts: %s",
+  async (started) => {
+    MockWebSocket.errorAfterCreated = started
+    MockWebSocket.rejection = {
+      message: "Invalid value: 'output.encrypted_content'",
+      remaining: 1,
+    }
+    const stream = await createResponses(
+      {
+        model: "gpt-test",
+        input: "hello",
+        stream: true,
+        include: ["output.encrypted_content"],
+      },
+      {
+        initiator: "user",
+        requestId: "compat-retry",
+        transport: "websocket",
+        vision: false,
+      },
+    )
+    const chunks = await collectStreamChunks(stream as AsyncIterable<unknown>)
+    expect(MockWebSocket.instances).toHaveLength(started ? 1 : 2)
+    if (!started) {
+      const sent = JSON.parse(
+        MockWebSocket.instances[1].sent[0],
+      ) as ResponsesPayload
+      expect(sent.include).toBeUndefined()
+      expect(JSON.stringify(chunks)).toContain("response.completed")
+    } else {
+      expect(JSON.stringify(chunks)).toContain("Invalid value")
+    }
+  },
+)
+
+test.each([
+  { models: undefined },
+  { models: [] },
+  { models: ["gpt-6-astra"] },
+  { models: ["gpt-6-luna-preview"] },
+])(
+  "Responses websocket preserves output token replay include for unlisted models with config %j",
+  async ({ models }) => {
+    getConfig().noEncryptedOutputModels = models
+    const payload: ResponsesPayload = {
+      include: ["reasoning.encrypted_content", "output.encrypted_content"],
+      input: "hello",
+      model: "gpt-6-luna",
+      stream: true,
+    }
+
+    const response = await createResponses(payload, {
+      initiator: "user",
+      requestId: "request-output-replay",
+      transport: "websocket",
+      vision: false,
+    })
+    await collectStreamChunks(response as AsyncIterable<unknown>)
+
+    const sent = JSON.parse(
+      MockWebSocket.instances[0]?.sent[0] ?? "",
+    ) as ResponsesPayload
+    expect(sent.include).toEqual([
+      "reasoning.encrypted_content",
+      "output.encrypted_content",
+    ])
+    expect(payload.include).toEqual(sent.include)
+  },
+)
+
+test("Responses websocket removes output token replay include for configured models", async () => {
+  getConfig().noEncryptedOutputModels = ["gpt-6-astra"]
+  const payload: ResponsesPayload = {
+    include: ["reasoning.encrypted_content", "output.encrypted_content"],
+    input: "hello",
+    model: "gpt-6-astra",
+    stream: true,
+  }
+
+  const response = await createResponses(payload, {
+    initiator: "user",
+    requestId: "request-output-replay",
+    transport: "websocket",
+    vision: false,
+  })
+  await collectStreamChunks(response as AsyncIterable<unknown>)
+
+  const sent = JSON.parse(MockWebSocket.instances[0]?.sent[0] ?? "") as {
+    include?: Array<string>
+    type?: string
+  }
+  expect(sent.type).toBe("response.create")
+  expect(sent.include).toEqual(["reasoning.encrypted_content"])
+  expect(payload.include).toEqual([
+    "reasoning.encrypted_content",
+    "output.encrypted_content",
+  ])
+})
+
+test("Responses websocket omits include when only disabled output token replay is requested", async () => {
+  getConfig().noEncryptedOutputModels = ["gpt-6-astra"]
+  const payload: ResponsesPayload = {
+    include: ["output.encrypted_content"],
+    input: "hello",
+    model: "gpt-6-astra",
+    stream: true,
+  }
+
+  const response = await createResponses(payload, {
+    initiator: "user",
+    requestId: "request-output-replay-only",
+    transport: "websocket",
+    vision: false,
+  })
+  await collectStreamChunks(response as AsyncIterable<unknown>)
+
+  const sent = JSON.parse(
+    MockWebSocket.instances[0]?.sent[0] ?? "",
+  ) as ResponsesPayload
+  expect(sent).not.toHaveProperty("include")
+  expect(payload.include).toEqual(["output.encrypted_content"])
 })
 
 test("Responses websocket pool reuses the same connection for matching pool keys", async () => {
@@ -272,34 +469,113 @@ test("Responses websocket pool reuses the same connection for matching pool keys
   expect(MockWebSocket.instances[0]?.sent).toHaveLength(2)
 })
 
-test("Responses websocket binding closes only its upstream connection", async () => {
-  await collectResponsesStream("request-binding-a", {
-    connectionId: "connection-a",
-  })
-  await collectResponsesStream("request-binding-b", {
-    connectionId: "connection-b",
-  })
+test("Responses websocket discards a connection after a server error event", async () => {
+  MockWebSocket.autoComplete = false
+  const chunksPromise = collectStreamChunks(
+    await startResponsesStream("request-error"),
+  )
+  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
 
-  closeResponsesWebSocketBinding("connection-a")
-  await waitFor(
-    () => MockWebSocket.instances[0]?.readyState === MockWebSocket.CLOSED,
+  MockWebSocket.instances[0]?.emitMessage(
+    JSON.stringify({
+      error: {
+        code: "invalid_request_body",
+        message:
+          "Encrypted function output content could not be decrypted or decoded.",
+      },
+      type: "error",
+    }),
   )
 
+  const chunks = await chunksPromise
+  expect(chunks.map((chunk) => chunk.event)).toEqual(["error"])
   expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.CLOSED)
-  expect(MockWebSocket.instances[1]?.readyState).toBe(MockWebSocket.OPEN)
+
+  await expectNextRequestUsesNewConnection("request-error")
 })
 
-test("Responses websocket pool rotates a connection before the upstream lifetime limit", async () => {
-  let now = 1_000
-  Date.now = () => now
+test("Responses websocket discards a connection after a response.failed event", async () => {
+  MockWebSocket.autoComplete = false
+  const chunksPromise = collectStreamChunks(
+    await startResponsesStream("request-failed"),
+  )
+  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
 
-  await collectResponsesStream("request-1")
-  now += 55 * 60_000
-  await collectResponsesStream("request-1")
+  const failedResponse = {
+    ...createResponsesResult("gpt-test", "resp-failed"),
+    status: "failed",
+  }
+  MockWebSocket.instances[0]?.emitMessage(
+    JSON.stringify({
+      response: { ...failedResponse, status: "in_progress" },
+      sequence_number: 0,
+      type: "response.created",
+    }),
+  )
+  MockWebSocket.instances[0]?.emitMessage(
+    JSON.stringify({
+      response: failedResponse,
+      sequence_number: 1,
+      type: "response.failed",
+    }),
+  )
 
-  expect(MockWebSocket.instances).toHaveLength(2)
+  const chunks = await chunksPromise
+  expect(chunks.map((chunk) => chunk.event)).toEqual([
+    "response.created",
+    "response.failed",
+  ])
   expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.CLOSED)
-  expect(MockWebSocket.instances[1]?.sent).toHaveLength(1)
+
+  await expectNextRequestUsesNewConnection("request-failed")
+})
+
+test("Responses websocket keeps a connection pooled after response.incomplete", async () => {
+  MockWebSocket.autoComplete = false
+  const chunksPromise = collectStreamChunks(
+    await startResponsesStream("request-incomplete"),
+  )
+  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+
+  MockWebSocket.instances[0]?.emitMessage(
+    JSON.stringify({
+      response: {
+        ...createResponsesResult("gpt-test", "resp-incomplete"),
+        incomplete_details: { reason: "max_output_tokens" },
+        status: "incomplete",
+      },
+      sequence_number: 1,
+      type: "response.incomplete",
+    }),
+  )
+
+  const chunks = await chunksPromise
+  expect(chunks.map((chunk) => chunk.event)).toEqual(["response.incomplete"])
+  expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.OPEN)
+
+  const nextRequest = collectResponsesStream("request-incomplete")
+  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 2)
+  MockWebSocket.instances[0]?.completeLatestResponse()
+  await nextRequest
+
+  expect(MockWebSocket.instances).toHaveLength(1)
+})
+
+test("Responses stream terminal disposition only reuses successful terminal events", () => {
+  const dispositionOf = (data?: string) =>
+    getResponsesStreamTerminalDisposition({ data })
+
+  expect(dispositionOf()).toBe("continue")
+  expect(dispositionOf("[DONE]")).toBe("continue")
+  expect(dispositionOf("not json")).toBe("continue")
+  expect(dispositionOf('{"type":"response.created"}')).toBe("continue")
+  expect(dispositionOf('{"type":"response.output_text.delta"}')).toBe(
+    "continue",
+  )
+  expect(dispositionOf('{"type":"response.completed"}')).toBe("reuse")
+  expect(dispositionOf('{"type":"response.incomplete"}')).toBe("reuse")
+  expect(dispositionOf('{"type":"response.failed"}')).toBe("discard")
+  expect(dispositionOf('{"type":"error"}')).toBe("discard")
 })
 
 test("Responses websocket remains reusable when the consumer stops after the terminal chunk", async () => {
@@ -405,7 +681,69 @@ test("Responses websocket does not open until the stream is consumed", async () 
   await iterator.next()
 })
 
-test("Responses websocket serializes concurrent requests on one connection", async () => {
+test("Responses websocket delayed concurrent streams still use dedicated connections", async () => {
+  MockWebSocket.autoComplete = false
+
+  const firstResponse = await createResponses(
+    {
+      input: "hello",
+      model: "gpt-test",
+      stream: true,
+    },
+    {
+      initiator: "user",
+      requestId: "request-1",
+      transport: "websocket",
+      vision: false,
+    },
+  )
+  const secondResponse = await createResponses(
+    {
+      input: "hello",
+      model: "gpt-test",
+      stream: true,
+    },
+    {
+      initiator: "user",
+      requestId: "request-1",
+      transport: "websocket",
+      vision: false,
+    },
+  )
+
+  expect(MockWebSocket.instances).toHaveLength(0)
+
+  const firstIterator = (firstResponse as AsyncIterable<unknown>)[
+    Symbol.asyncIterator
+  ]()
+  const secondIterator = (secondResponse as AsyncIterable<unknown>)[
+    Symbol.asyncIterator
+  ]()
+  const firstChunk = firstIterator.next()
+
+  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+
+  const secondChunk = secondIterator.next()
+
+  await waitFor(
+    () =>
+      MockWebSocket.instances.length === 2
+      && MockWebSocket.instances[1]?.sent.length === 1,
+  )
+
+  expect(MockWebSocket.instances[0]?.sent).toHaveLength(1)
+  expect(MockWebSocket.instances[1]?.sent).toHaveLength(1)
+
+  MockWebSocket.instances[1]?.completeLatestResponse()
+  await secondChunk
+  await secondIterator.next()
+
+  MockWebSocket.instances[0]?.completeLatestResponse()
+  await firstChunk
+  await firstIterator.next()
+})
+
+test("Responses websocket concurrent request bypasses the pool without closing the previous websocket", async () => {
   MockWebSocket.autoComplete = false
 
   const firstResponse = await createResponses(
@@ -429,129 +767,122 @@ test("Responses websocket serializes concurrent requests on one connection", asy
   await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
 
   const secondPromise = collectResponsesStream("request-1")
-  await new Promise<void>((resolve) => originalSetTimeout(resolve, 10))
-  expect(MockWebSocket.instances).toHaveLength(1)
+
+  await waitFor(
+    () =>
+      MockWebSocket.instances.length === 2
+      && MockWebSocket.instances[1]?.sent.length === 1,
+  )
+
+  expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.OPEN)
   expect(MockWebSocket.instances[0]?.sent).toHaveLength(1)
+  expect(MockWebSocket.instances[1]?.sent).toHaveLength(1)
+
+  MockWebSocket.instances[1]?.completeLatestResponse()
+  await secondPromise
+
+  expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.OPEN)
+
+  MockWebSocket.instances[0]?.completeLatestResponse()
+  await firstChunk
+  await firstIterator.next()
+})
+
+test("Responses websocket multiple concurrent requests each use a dedicated connection", async () => {
+  MockWebSocket.autoComplete = false
+
+  const firstResponse = await createResponses(
+    {
+      input: "hello",
+      model: "gpt-test",
+      stream: true,
+    },
+    {
+      initiator: "user",
+      requestId: "request-1",
+      transport: "websocket",
+      vision: false,
+    },
+  )
+  const firstIterator = (firstResponse as AsyncIterable<unknown>)[
+    Symbol.asyncIterator
+  ]()
+  const firstChunk = firstIterator.next()
+
+  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+
+  const secondPromise = collectResponsesStream("request-1")
+  const thirdPromise = collectResponsesStream("request-1")
+
+  await waitFor(
+    () =>
+      MockWebSocket.instances.length === 3
+      && MockWebSocket.instances[1]?.sent.length === 1,
+  )
+
+  expect(MockWebSocket.instances[2]?.sent).toHaveLength(1)
+
+  MockWebSocket.instances[1]?.completeLatestResponse()
+  await secondPromise
+
+  expect(MockWebSocket.instances[0]?.sent).toHaveLength(1)
+  expect(MockWebSocket.instances[1]?.sent).toHaveLength(1)
+  expect(MockWebSocket.instances[2]?.sent).toHaveLength(1)
+
+  MockWebSocket.instances[2]?.completeLatestResponse()
+  await thirdPromise
+
+  MockWebSocket.instances[0]?.completeLatestResponse()
+  await firstChunk
+  await firstIterator.next()
+})
+
+test("Responses websocket sequential request reuses the pooled connection after concurrent work completes", async () => {
+  MockWebSocket.autoComplete = false
+
+  const firstResponse = await createResponses(
+    {
+      input: "hello",
+      model: "gpt-test",
+      stream: true,
+    },
+    {
+      initiator: "user",
+      requestId: "request-1",
+      transport: "websocket",
+      vision: false,
+    },
+  )
+  const firstIterator = (firstResponse as AsyncIterable<unknown>)[
+    Symbol.asyncIterator
+  ]()
+  const firstChunk = firstIterator.next()
+
+  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
+
+  const secondPromise = collectResponsesStream("request-1")
+
+  await waitFor(
+    () =>
+      MockWebSocket.instances.length === 2
+      && MockWebSocket.instances[1]?.sent.length === 1,
+  )
+
+  MockWebSocket.instances[1]?.completeLatestResponse()
+  await secondPromise
 
   MockWebSocket.instances[0]?.completeLatestResponse()
   await firstChunk
   await firstIterator.next()
 
+  const thirdPromise = collectResponsesStream("request-1")
   await waitFor(() => MockWebSocket.instances[0]?.sent.length === 2)
-  MockWebSocket.instances[0]?.completeLatestResponse()
-  await secondPromise
 
-  expect(MockWebSocket.instances).toHaveLength(1)
-  expect(MockWebSocket.instances[0]?.sent).toHaveLength(2)
-})
-
-test("Responses limits oversized generations across connections", async () => {
-  MockWebSocket.autoComplete = false
-
-  const payloadBytes = 5 * 1024 * 1024
-  const promises = Array.from({ length: 5 }, (_, index) =>
-    collectResponsesStream(`concurrent-request-${index + 1}`, {
-      payloadBytes,
-    }),
-  )
-
-  await waitFor(
-    () =>
-      MockWebSocket.instances.filter((websocket) => websocket.sent.length > 0)
-        .length === 4,
-  )
-  expect(MockWebSocket.instances).toHaveLength(4)
+  expect(MockWebSocket.instances).toHaveLength(2)
+  expect(MockWebSocket.instances[1]?.sent).toHaveLength(1)
 
   MockWebSocket.instances[0]?.completeLatestResponse()
-  await promises[0]
-
-  await waitFor(
-    () =>
-      MockWebSocket.instances.filter((websocket) => websocket.sent.length > 0)
-        .length === 5,
-  )
-  expect(MockWebSocket.instances).toHaveLength(5)
-
-  for (const websocket of MockWebSocket.instances.slice(1)) {
-    websocket.completeLatestResponse()
-  }
-  await Promise.all(promises.slice(1))
-})
-
-test("Responses allows normal generations to use available capacity", async () => {
-  MockWebSocket.autoComplete = false
-
-  const promises = [
-    collectResponsesStream("normal-concurrent-request-1"),
-    collectResponsesStream("normal-concurrent-request-2"),
-    collectResponsesStream("normal-concurrent-request-3"),
-  ]
-
-  await waitFor(
-    () =>
-      MockWebSocket.instances.filter((websocket) => websocket.sent.length > 0)
-        .length === 3,
-  )
-  for (const websocket of MockWebSocket.instances) {
-    websocket.completeLatestResponse()
-  }
-  await Promise.all(promises)
-
-  expect(MockWebSocket.instances).toHaveLength(3)
-})
-
-test("Responses prioritizes user requests over background subagents", async () => {
-  MockWebSocket.autoComplete = false
-
-  const activePromises = Array.from({ length: 12 }, (_, index) =>
-    collectResponsesStream(`active-priority-request-${index + 1}`),
-  )
-  await waitFor(
-    () =>
-      MockWebSocket.instances.filter((websocket) => websocket.sent.length > 0)
-        .length === 12,
-  )
-
-  const backgroundPromise = collectResponsesStream("queued-background", {
-    subagentMarker: {
-      agent_id: "memory-agent",
-      agent_type: "memory_consolidation",
-      session_id: "memory-session",
-    },
-  })
-  const userPromise = collectResponsesStream("queued-user")
-  await new Promise<void>((resolve) => originalSetTimeout(resolve, 10))
-  expect(MockWebSocket.instances).toHaveLength(12)
-
-  MockWebSocket.instances[0]?.completeLatestResponse()
-  await activePromises[0]
-  await waitFor(
-    () =>
-      MockWebSocket.instances.filter((websocket) => websocket.sent.length > 0)
-        .length === 13,
-  )
-  const admittedUserPayload = JSON.parse(
-    MockWebSocket.instances[12]?.sent[0] ?? "{}",
-  ) as { initiator?: unknown }
-  expect(admittedUserPayload.initiator).toBe("user")
-
-  MockWebSocket.instances[12]?.completeLatestResponse()
-  await userPromise
-  await waitFor(
-    () =>
-      MockWebSocket.instances.filter((websocket) => websocket.sent.length > 0)
-        .length === 14,
-  )
-  const admittedBackgroundPayload = JSON.parse(
-    MockWebSocket.instances[13]?.sent[0] ?? "{}",
-  ) as { initiator?: unknown }
-  expect(admittedBackgroundPayload.initiator).toBe("agent")
-
-  MockWebSocket.instances[13]?.completeLatestResponse()
-  for (const websocket of MockWebSocket.instances.slice(1, 12)) {
-    websocket.completeLatestResponse()
-  }
-  await Promise.all([...activePromises.slice(1), backgroundPromise])
+  await thirdPromise
 })
 
 test("Responses websocket stream failure includes the underlying reason", async () => {
@@ -585,505 +916,6 @@ test("Responses websocket stream failure includes the underlying reason", async 
   expect(chunks[0]?.data).toContain(
     '"message":"Upstream connection lost, Responses websocket stream error: socket hang up"',
   )
-})
-
-test("Responses websocket closes the upstream generation when aborted", async () => {
-  MockWebSocket.autoComplete = false
-  const controller = new AbortController()
-
-  const response = await createResponses(
-    {
-      input: "hello",
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-abort",
-      signal: controller.signal,
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
-  controller.abort()
-  const chunks = await chunksPromise
-
-  expect(MockWebSocket.instances[0]?.readyState).toBe(MockWebSocket.CLOSED)
-  expect(chunks).toEqual([])
-})
-
-test("Responses websocket retries transient errors on a fresh connection", async () => {
-  MockWebSocket.autoComplete = false
-
-  const response = await createResponses(
-    {
-      input: "hello",
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-1",
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
-  MockWebSocket.instances[0]?.emitMessage(
-    JSON.stringify({
-      error: {
-        code: "service_unavailable",
-        message: "internal server error",
-      },
-      type: "error",
-    }),
-  )
-
-  await waitFor(() => MockWebSocket.instances[1]?.sent.length === 1)
-  MockWebSocket.instances[1]?.completeLatestResponse()
-
-  const chunks = await chunksPromise
-
-  expect(MockWebSocket.instances).toHaveLength(2)
-  expect(chunks).toHaveLength(1)
-  expect(chunks[0]?.event).toBe("response.completed")
-})
-
-test("Responses websocket falls back to HTTP after repeated transient errors", async () => {
-  MockWebSocket.autoComplete = false
-  const fetchMock = mock((_url: string | URL | Request, _init?: RequestInit) =>
-    Promise.resolve(
-      new Response(
-        `event: response.completed\ndata: ${JSON.stringify({
-          response: createResponsesResult("gpt-6-astra", "resp-http"),
-          sequence_number: 1,
-          type: "response.completed",
-        })}\n\n`,
-        {
-          headers: { "content-type": "text/event-stream" },
-          status: 200,
-        },
-      ),
-    ),
-  )
-  globalThis.fetch = fetchMock as unknown as typeof fetch
-
-  const response = await createResponses(
-    {
-      input: "hello",
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-http-fallback",
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  for (let index = 0; index < 3; index += 1) {
-    await waitFor(() => MockWebSocket.instances[index]?.sent.length === 1)
-    MockWebSocket.instances[index]?.emitMessage(
-      JSON.stringify({
-        error: {
-          code: "internal_error",
-          message: "internal server error",
-        },
-        type: "error",
-      }),
-    )
-  }
-
-  const chunks = await chunksPromise
-
-  expect(MockWebSocket.instances).toHaveLength(3)
-  expect(fetchMock).toHaveBeenCalledTimes(1)
-  expect(chunks.at(-1)?.event).toBe("response.completed")
-  const fallbackPayload = JSON.parse(
-    fetchMock.mock.calls[0]?.[1]?.body as string,
-  ) as Record<string, unknown>
-  expect(fallbackPayload.stream).toBe(true)
-  expect(fallbackPayload.type).toBeUndefined()
-  expect(fallbackPayload.initiator).toBeUndefined()
-})
-
-test("Responses websocket retries response.failed internal errors", async () => {
-  MockWebSocket.autoComplete = false
-
-  const response = await createResponses(
-    {
-      input: "hello",
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-response-failed",
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
-  MockWebSocket.instances[0]?.emitMessage(
-    JSON.stringify({
-      response: {
-        error: {
-          code: "internal_error",
-          message: "internal server error",
-        },
-        status: "failed",
-      },
-      type: "response.failed",
-    }),
-  )
-
-  await waitFor(() => MockWebSocket.instances[1]?.sent.length === 1)
-  MockWebSocket.instances[1]?.completeLatestResponse()
-
-  const chunks = await chunksPromise
-
-  expect(MockWebSocket.instances).toHaveLength(2)
-  expect(chunks).toHaveLength(1)
-  expect(chunks[0]?.event).toBe("response.completed")
-})
-
-test("Responses websocket retries an upstream connection lifetime error", async () => {
-  MockWebSocket.autoComplete = false
-
-  const response = await createResponses(
-    {
-      input: "hello",
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-1",
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
-  MockWebSocket.instances[0]?.emitMessage(
-    JSON.stringify({
-      error: {
-        code: "invalid_request_body",
-        message:
-          "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.",
-      },
-      type: "error",
-    }),
-  )
-
-  await waitFor(() => MockWebSocket.instances[1]?.sent.length === 1)
-  MockWebSocket.instances[1]?.completeLatestResponse()
-
-  const chunks = await chunksPromise
-
-  expect(MockWebSocket.instances).toHaveLength(2)
-  expect(chunks).toHaveLength(1)
-  expect(chunks[0]?.event).toBe("response.completed")
-})
-
-test("Responses websocket recovers invalid encrypted content error codes", async () => {
-  MockWebSocket.autoComplete = false
-
-  const response = await createResponses(
-    {
-      input: [
-        { content: "Continue", role: "user", type: "message" },
-        {
-          encrypted_content: "gAAA-invalid-SVo=",
-          id: "reasoning-1",
-          type: "reasoning",
-        },
-      ],
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-1",
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
-  MockWebSocket.instances[0]?.emitMessage(
-    JSON.stringify({
-      error: {
-        code: "invalid_request_body",
-        message:
-          "The encrypted content gAAA...SVo= could not be verified. Reason: Encrypted content could not be decrypted or parsed.",
-      },
-      type: "error",
-    }),
-  )
-
-  await waitFor(() => MockWebSocket.instances[1]?.sent.length === 1)
-  const retryPayload = JSON.parse(
-    MockWebSocket.instances[1]?.sent[0] ?? "{}",
-  ) as { input?: Array<Record<string, unknown>> }
-  MockWebSocket.instances[1]?.completeLatestResponse()
-  const chunks = await chunksPromise
-
-  expect(retryPayload.input?.some((item) => "encrypted_content" in item)).toBe(
-    false,
-  )
-  expect(chunks.at(-1)?.event).toBe("response.completed")
-})
-
-test("Responses websocket replaces all encrypted input for generic decryption errors", async () => {
-  MockWebSocket.autoComplete = false
-
-  const response = await createResponses(
-    {
-      input: [
-        { content: "Continue", role: "user", type: "message" },
-        {
-          author: "/root/worker",
-          content: [
-            {
-              text: "Message Type: MESSAGE",
-              type: "input_text",
-            },
-            {
-              encrypted_content: "nested-invalid-cipher",
-              type: "encrypted_content",
-            },
-          ],
-          id: "agent-message-1",
-          recipient: "/root",
-          type: "agent_message",
-        },
-        {
-          encrypted_content: "first-invalid-cipher",
-          id: "reasoning-1",
-          summary: [{ text: "First recovered summary", type: "summary_text" }],
-          type: "reasoning",
-        },
-        {
-          encrypted_content: "second-invalid-cipher",
-          id: "reasoning-2",
-          summary: [{ text: "Second recovered summary", type: "summary_text" }],
-          type: "reasoning",
-        },
-      ],
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-1",
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
-  const initialPayload = JSON.parse(
-    MockWebSocket.instances[0]?.sent[0] ?? "{}",
-  ) as { input?: Array<Record<string, unknown>> }
-  expect(JSON.stringify(initialPayload.input)).not.toContain(
-    "nested-invalid-cipher",
-  )
-  expect(JSON.stringify(initialPayload.input)).not.toContain(
-    '"type":"encrypted_content"',
-  )
-  expect(JSON.stringify(initialPayload.input)).toContain("first-invalid-cipher")
-  expect(JSON.stringify(initialPayload.input)).toContain(
-    "second-invalid-cipher",
-  )
-  MockWebSocket.instances[0]?.emitMessage(
-    JSON.stringify({
-      error: {
-        code: "invalid_request_body",
-        message:
-          "Encrypted function output content could not be decrypted or decoded.",
-      },
-      type: "error",
-    }),
-  )
-
-  await waitFor(() => MockWebSocket.instances[1]?.sent.length === 1)
-  const retryPayload = JSON.parse(
-    MockWebSocket.instances[1]?.sent[0] ?? "{}",
-  ) as { input?: Array<Record<string, unknown>> }
-  MockWebSocket.instances[1]?.completeLatestResponse()
-  const chunks = await chunksPromise
-
-  expect(retryPayload.input?.some((item) => "encrypted_content" in item)).toBe(
-    false,
-  )
-  expect(JSON.stringify(retryPayload.input)).not.toContain(
-    "nested-invalid-cipher",
-  )
-  expect(JSON.stringify(retryPayload.input)).toContain("Message Type: MESSAGE")
-  expect(
-    retryPayload.input?.filter((item) => item.role === "assistant"),
-  ).toHaveLength(2)
-  expect(chunks.at(-1)?.event).toBe("response.completed")
-})
-
-test("Responses websocket removes an orphaned custom tool output after rejection", async () => {
-  MockWebSocket.autoComplete = false
-
-  const response = await createResponses(
-    {
-      input: [
-        {
-          call_id: "call-orphaned",
-          output: "stale output",
-          type: "custom_tool_call_output",
-        },
-        { content: "Continue", role: "user", type: "message" },
-      ],
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-1",
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
-  MockWebSocket.instances[0]?.emitMessage(
-    JSON.stringify({
-      error: {
-        code: "invalid_request_body",
-        message:
-          "No tool call found for custom tool call output with call_id call-orphaned.",
-      },
-      type: "error",
-    }),
-  )
-
-  await waitFor(() => MockWebSocket.instances[1]?.sent.length === 1)
-  const retryPayload = JSON.parse(
-    MockWebSocket.instances[1]?.sent[0] ?? "{}",
-  ) as { input?: Array<Record<string, unknown>> }
-  MockWebSocket.instances[1]?.completeLatestResponse()
-  const chunks = await chunksPromise
-
-  expect(
-    retryPayload.input?.some((item) => item.call_id === "call-orphaned"),
-  ).toBe(false)
-  expect(chunks.at(-1)?.event).toBe("response.completed")
-})
-
-test("Responses websocket does not retry an orphaned tool output with empty context", async () => {
-  MockWebSocket.autoComplete = false
-
-  const response = await createResponses(
-    {
-      input: [
-        {
-          call_id: "call-only-orphan",
-          output: "stale output",
-          type: "custom_tool_call_output",
-        },
-      ],
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-1",
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
-  MockWebSocket.instances[0]?.emitMessage(
-    JSON.stringify({
-      error: {
-        code: "invalid_request_body",
-        message:
-          "No tool call found for custom tool call output with call_id call-only-orphan.",
-      },
-      type: "error",
-    }),
-  )
-  const chunks = await chunksPromise
-
-  expect(MockWebSocket.instances).toHaveLength(1)
-  expect(chunks.at(-1)?.event).toBe("error")
-})
-
-test("Responses websocket retries prompt token overflow by dropping oldest complete tool groups", async () => {
-  MockWebSocket.autoComplete = false
-
-  const response = await createResponses(
-    {
-      input: [
-        {
-          arguments: "{}",
-          call_id: "old-call",
-          name: "inspect",
-          type: "function_call",
-        },
-        {
-          call_id: "old-call",
-          output: "x".repeat(20_000),
-          type: "function_call_output",
-        },
-        { content: "Continue", role: "user", type: "message" },
-      ],
-      model: "gpt-test",
-      stream: true,
-    },
-    {
-      initiator: "user",
-      requestId: "request-1",
-      transport: "websocket",
-      vision: false,
-    },
-  )
-  const chunksPromise = collectStreamChunks(response as AsyncIterable<unknown>)
-
-  await waitFor(() => MockWebSocket.instances[0]?.sent.length === 1)
-  MockWebSocket.instances[0]?.emitMessage(
-    JSON.stringify({
-      error: {
-        code: "model_max_prompt_tokens_exceeded",
-        message: "prompt token count of 1253375 exceeds the limit of 922000",
-      },
-      type: "error",
-    }),
-  )
-
-  await waitFor(() => MockWebSocket.instances[1]?.sent.length === 1)
-  const retryPayload = JSON.parse(
-    MockWebSocket.instances[1]?.sent[0] ?? "{}",
-  ) as { input?: Array<Record<string, unknown>> }
-  MockWebSocket.instances[1]?.completeLatestResponse()
-  const chunks = await chunksPromise
-
-  expect(retryPayload.input?.some((item) => item.call_id === "old-call")).toBe(
-    false,
-  )
-  expect(retryPayload.input?.some((item) => item.role === "user")).toBe(true)
-  expect(chunks.at(-1)?.event).toBe("response.completed")
 })
 
 test("Responses websocket emits an error event when the websocket closes without a terminal response", async () => {
@@ -1285,16 +1117,20 @@ test("Responses websocket cancellation while connecting closes the socket", asyn
 })
 
 test("Responses websocket buffer tracks bytes, binary data, and dequeue order", async () => {
-  const buffer = new WebSocketMessageBuffer(32, 4)
+  const buffer = new WebSocketMessageBuffer(8, 4)
   const binary = new TextEncoder().encode("bc")
 
-  expect(buffer.enqueue("a")).toBe(true)
+  expect(buffer.enqueue("中文")).toBe(true)
   expect(buffer.enqueue(binary)).toBe(true)
-  expect(buffer.bufferedBytes).toBe(3)
+  expect(buffer.bufferedBytes).toBe(8)
   expect(buffer.bufferedMessages).toBe(2)
-  expect(await buffer.dequeue()).toBe("a")
+  expect(buffer.enqueue("x")).toBe(false)
+  expect(await buffer.dequeue()).toBe("中文")
   expect(buffer.bufferedBytes).toBe(2)
+  expect(buffer.enqueue({ toString: () => "😀" })).toBe(true)
+  expect(buffer.bufferedBytes).toBe(6)
   expect(await buffer.dequeue()).toBe("bc")
+  expect(await buffer.dequeue()).toBe("😀")
   expect(buffer.bufferedBytes).toBe(0)
   expect(buffer.bufferedMessages).toBe(0)
 })
@@ -1350,7 +1186,8 @@ const createTestPooledStream = (
         const parsed = JSON.parse(data) as { type?: string }
         return { data, event: parsed.type }
       },
-      isTerminalChunk: (chunk) => chunk.event === "response.completed",
+      getTerminalDisposition: (chunk) =>
+        chunk.event === "response.completed" ? "reuse" : "continue",
       maxBufferedBytes: overrides.maxBufferedBytes ?? 1024,
       maxBufferedMessages: overrides.maxBufferedMessages ?? 32,
       openErrorMessage: "open failed",
@@ -1376,19 +1213,10 @@ const getRejectedError = async (promise: Promise<unknown>): Promise<Error> => {
   throw new Error("Expected promise to reject")
 }
 
-const collectResponsesStream = async (
+const startResponsesStream = async (
   requestId: string,
-  options: {
-    connectionId?: string
-    payloadBytes?: number
-    subagentMarker?: {
-      agent_id: string
-      agent_type: string
-      session_id: string
-    }
-  } = {},
-): Promise<void> => {
-  const response = await createResponses(
+): Promise<AsyncIterable<unknown>> =>
+  (await createResponses(
     {
       input: "hello",
       model: "gpt-test",
@@ -1397,15 +1225,27 @@ const collectResponsesStream = async (
     {
       initiator: "user",
       requestId,
-      ...options,
       transport: "websocket",
       vision: false,
     },
-  )
+  )) as AsyncIterable<unknown>
 
-  for await (const _chunk of response as AsyncIterable<unknown>) {
+const collectResponsesStream = async (requestId: string): Promise<void> => {
+  for await (const _chunk of await startResponsesStream(requestId)) {
     // consume stream
   }
+}
+
+const expectNextRequestUsesNewConnection = async (
+  requestId: string,
+): Promise<void> => {
+  const nextRequest = collectResponsesStream(requestId)
+  await waitFor(() => MockWebSocket.instances[1]?.sent.length === 1)
+  MockWebSocket.instances[1]?.completeLatestResponse()
+  await nextRequest
+
+  expect(MockWebSocket.instances).toHaveLength(2)
+  expect(MockWebSocket.instances[0]?.sent).toHaveLength(1)
 }
 
 const collectStreamChunks = async (
@@ -1463,3 +1303,415 @@ const restoreProxyEnv = (
     process.env[key] = value
   }
 }
+
+const continuationRequest = (
+  socketIndex: number,
+  requestIndex: number,
+): ResponsesPayload =>
+  JSON.parse(
+    MockWebSocket.instances[socketIndex].sent[requestIndex],
+  ) as ResponsesPayload
+
+const withAffinity = <T>(affinity: string, callback: () => T): T =>
+  requestContext.run(
+    {
+      traceId: "continuation",
+      startTime: Date.now(),
+      userAgent: "claude-code",
+      rootSessionId: "shared-root",
+      sessionAffinity: affinity,
+      parentSessionId: undefined,
+    },
+    callback,
+  )
+const continuationInput = [
+  { type: "message", role: "user", content: "hello" },
+] as const
+const continuationOutput = [
+  {
+    type: "reasoning",
+    id: "server-reasoning",
+    encrypted_content: "cipher",
+    summary: [],
+  },
+  {
+    type: "message",
+    id: "server-message",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text: "answer", annotations: [] }],
+  },
+] satisfies ResponsesResult["output"]
+const continuationHistory = () => [
+  ...continuationInput,
+  ...continuationOutput,
+  ...continuationInput,
+]
+const getContinuationRequestId = () =>
+  requestContext.getStore()?.sessionAffinity ?? "continuation"
+const sendContinuationTurn = async (
+  input: ResponsesPayload["input"],
+  clientSignal = new AbortController().signal,
+) =>
+  collectStreamChunks(
+    (await createResponses(
+      { model: "gpt-continuation", stream: true, input },
+      {
+        requestId: getContinuationRequestId(),
+        initiator: "user",
+        transport: "websocket",
+        vision: false,
+        clientSignal,
+      },
+    )) as AsyncIterable<unknown>,
+  )
+
+test("Copilot websocket continues an existing stable pool key and isolates agents", async () => {
+  await withAffinity("agent-a", async () => {
+    await sendContinuationTurn([...continuationInput])
+    await sendContinuationTurn(continuationHistory())
+  })
+  expect(MockWebSocket.instances).toHaveLength(1)
+  expect(continuationRequest(0, 1)).toMatchObject({
+    previous_response_id: "resp-1",
+    input: [...continuationInput],
+  })
+  await withAffinity("agent-b", () =>
+    sendContinuationTurn(continuationHistory()),
+  )
+  expect(MockWebSocket.instances).toHaveLength(2)
+  expect(continuationRequest(1, 0).previous_response_id).toBeUndefined()
+})
+
+test("Copilot cancellation drains the old stream while the follow-up uses a separate connection", async () => {
+  await withAffinity("copilot-cancel", async () => {
+    await sendContinuationTurn([...continuationInput])
+    MockWebSocket.autoComplete = false
+    const controller = new AbortController()
+    const socket = MockWebSocket.instances[0]
+    const input = continuationHistory()
+    const cancelled = sendContinuationTurn(input, controller.signal)
+    await waitFor(() => socket.sent.length === 2)
+    socket.emitMessage(
+      JSON.stringify({ type: "response.created", response: { id: "resp-2" } }),
+    )
+    controller.abort()
+
+    MockWebSocket.autoComplete = true
+    await sendContinuationTurn(input)
+    expect(socket.sent).toHaveLength(2)
+    expect(socket.readyState).toBe(MockWebSocket.OPEN)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(continuationRequest(1, 0).previous_response_id).toBeUndefined()
+
+    socket.completeLatestResponse()
+    await cancelled
+    await sendContinuationTurn(input)
+    expect(continuationRequest(0, 2).previous_response_id).toBe("resp-1")
+    expect(MockWebSocket.instances).toHaveLength(2)
+  })
+})
+
+test.each([
+  { code: "previous_response_not_found" },
+  { code: "unsupported_parameter", param: "previous_response_id" },
+  { code: "unknown_parameter", param: "previous_response_id" },
+  { code: "invalid_request_body", param: "previous_response_id" },
+])(
+  "retries a rejected automatic continuation once with full input (%j)",
+  async (error) => {
+    await withAffinity("retry", async () => {
+      await sendContinuationTurn([...continuationInput])
+      MockWebSocket.continuationError = error
+      const chunks = await sendContinuationTurn(continuationHistory())
+      expect(chunks.some((chunk) => chunk.event === "error")).toBe(false)
+    })
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(continuationRequest(0, 1).previous_response_id).toBe("resp-1")
+    expect(continuationRequest(1, 0)).toMatchObject({
+      input: continuationHistory(),
+    })
+    expect(continuationRequest(1, 0).previous_response_id).toBeUndefined()
+  },
+)
+
+test.each(["response-started", "other-error"])(
+  "does not replay a continuation after %s",
+  async (mode) => {
+    await withAffinity("no-retry", async () => {
+      await sendContinuationTurn([...continuationInput])
+      MockWebSocket.errorAfterCreated = mode === "response-started"
+      MockWebSocket.continuationError = {
+        code:
+          mode === "other-error" ? "server_error" : (
+            "previous_response_not_found"
+          ),
+      }
+      const chunks = await sendContinuationTurn(continuationHistory())
+      expect(chunks.some((chunk) => chunk.event === "error")).toBe(true)
+    })
+    expect(MockWebSocket.instances).toHaveLength(1)
+  },
+)
+
+test("reconnected sockets send full history", async () => {
+  await withAffinity("reconnect", async () => {
+    await sendContinuationTurn([...continuationInput])
+    MockWebSocket.instances[0].close()
+    await sendContinuationTurn(continuationHistory())
+  })
+  expect(MockWebSocket.instances).toHaveLength(2)
+  expect(continuationRequest(1, 0).previous_response_id).toBeUndefined()
+})
+
+test("HTTP requests keep full input even when the websocket has a continuation", async () => {
+  const fetchBefore = globalThis.fetch
+  try {
+    await withAffinity("http", async () => {
+      await sendContinuationTurn([...continuationInput])
+      let body: ResponsesPayload | undefined
+      globalThis.fetch = ((_url: unknown, init?: RequestInit) => {
+        body = JSON.parse(init?.body as string) as ResponsesPayload
+        return Promise.resolve(
+          Response.json(createResponsesResult("gpt-continuation")),
+        )
+      }) as typeof fetch
+      await createResponses(
+        {
+          model: "gpt-continuation",
+          input: continuationHistory(),
+        },
+        {
+          requestId: "http",
+          initiator: "user",
+          transport: "http",
+          vision: false,
+        },
+      )
+      expect(body?.previous_response_id).toBeUndefined()
+      expect(body?.input).toEqual(continuationHistory())
+    })
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+})
+
+// Exercise the shared interrupt-capable transport independently of Copilot.
+const sendInterruptibleTurn = (
+  input: ResponsesPayload["input"],
+  clientSignal = new AbortController().signal,
+) =>
+  collectStreamChunks(
+    createResponsesSafeStream(
+      createContinuableResponsesWebSocketStream(
+        {
+          headers: {},
+          payload: {
+            type: "response.create",
+            model: "gpt-continuation",
+            input,
+          },
+          poolKey: `interrupt-${getContinuationRequestId()}`,
+          interruptSignal: clientSignal,
+          url: "wss://responses.example/responses",
+        },
+        {
+          createChunk: (data) =>
+            decodeResponsesWebSocketChunk(data, () => false),
+          getTerminalDisposition: getResponsesStreamTerminalDisposition,
+          maxBufferedBytes: 65536,
+          maxBufferedMessages: 32,
+          openErrorMessage: "open failed",
+          openTimeoutMs: 100,
+          poolIdleTimeoutMs: 1000,
+          streamErrorMessage: "stream failed",
+          streamInactivityTimeoutMs: 30000,
+          terminalChunkMissingMessage: "terminal missing",
+        },
+        { sessionId: getContinuationRequestId(), clientSignal },
+      ),
+    ),
+  )
+
+const interruptedResponseId = "resp-interrupted"
+const interruptAcknowledgement = {
+  type: "response.interrupt.accepted",
+  response_id: interruptedResponseId,
+}
+const interruptedTerminal = {
+  type: "response.incomplete",
+  response: {
+    ...createResponsesResult("gpt-continuation", interruptedResponseId),
+    status: "incomplete",
+    incomplete_details: { reason: "interrupted" },
+  },
+}
+const emitInterruptibleResponseCreated = (socket: MockWebSocket) => {
+  socket.emitMessage(
+    JSON.stringify({
+      type: "response.created",
+      response: { id: interruptedResponseId },
+    }),
+  )
+}
+
+const startInterruptibleTurn = async () => {
+  await sendInterruptibleTurn([...continuationInput])
+  MockWebSocket.autoComplete = false
+  const controller = new AbortController()
+  const socket = MockWebSocket.instances[0]
+  const input = continuationHistory()
+  const stream = sendInterruptibleTurn(input, controller.signal)
+  await waitFor(() => socket.sent.length === 2)
+  expect(continuationRequest(0, 1).previous_response_id).toBe("resp-1")
+  return { controller, socket, input, stream }
+}
+
+test.each(["acknowledgement-first", "terminal-first"] as const)(
+  "interrupts on the existing socket and resumes after both events (%s)",
+  async (order) => {
+    await withAffinity(`interrupt-${order}`, async () => {
+      const { controller, socket, input, stream } =
+        await startInterruptibleTurn()
+      if (order === "acknowledgement-first") {
+        emitInterruptibleResponseCreated(socket)
+        await delay(0)
+      }
+      controller.abort()
+      const followup = { ...continuationInput[0], content: "follow-up" }
+      const resent = sendInterruptibleTurn([...input, followup])
+      if (order === "terminal-first") {
+        await delay(0)
+        expect(socket.sent).toHaveLength(2)
+        expect(MockWebSocket.instances).toHaveLength(1)
+        emitInterruptibleResponseCreated(socket)
+      }
+      await waitFor(() => socket.sent.length === 3)
+      expect(JSON.parse(socket.sent[2])).toEqual({
+        type: "response.interrupt",
+        response_id: interruptedResponseId,
+        mode: "discard_partial_items",
+      })
+
+      const [first, second] =
+        order === "acknowledgement-first" ?
+          [interruptAcknowledgement, interruptedTerminal]
+        : [interruptedTerminal, interruptAcknowledgement]
+      socket.emitMessage(JSON.stringify(first))
+      await delay(0)
+      expect(socket.sent).toHaveLength(3)
+      expect(MockWebSocket.instances).toHaveLength(1)
+      socket.emitMessage(JSON.stringify(second))
+
+      await waitFor(() => socket.sent.length === 4)
+      expect(continuationRequest(0, 3)).toMatchObject({
+        previous_response_id: "resp-1",
+        input: [...continuationInput, followup],
+      })
+      socket.completeLatestResponse()
+      expect((await resent).at(-1)?.data).toContain('"id":"resp-4"')
+      expect((await stream).map((chunk) => chunk.event)).toEqual([
+        "response.created",
+        "response.incomplete",
+      ])
+      expect(MockWebSocket.instances).toHaveLength(1)
+    })
+  },
+)
+
+test.each(["rejected", "wrong-id", "timeout", "closed", "missing-id"] as const)(
+  "falls back to full input when the interrupt cannot release the socket (%s)",
+  async (mode) => {
+    await withAffinity(`interrupt-fallback-${mode}`, async () => {
+      const { controller, socket, input, stream } =
+        await startInterruptibleTurn()
+      if (mode !== "missing-id") emitInterruptibleResponseCreated(socket)
+      controller.abort()
+      if (mode !== "missing-id") await waitFor(() => socket.sent.length === 3)
+      MockWebSocket.autoComplete = true
+      const resent = sendInterruptibleTurn(input)
+      await delay(0)
+      expect(MockWebSocket.instances).toHaveLength(1)
+
+      if (mode === "closed") socket.close()
+      if (mode === "rejected")
+        socket.emitMessage(
+          JSON.stringify({
+            ...interruptAcknowledgement,
+            type: "response.interrupt.failed",
+          }),
+        )
+      if (mode === "wrong-id")
+        socket.emitMessage(
+          JSON.stringify({
+            ...interruptAcknowledgement,
+            response_id: "resp-other",
+          }),
+        )
+      if (mode === "timeout")
+        socket.emitMessage(JSON.stringify(interruptAcknowledgement))
+
+      await resent
+      await stream
+      expect(socket.readyState).toBe(MockWebSocket.CLOSED)
+      expect(socket.sent).toHaveLength(mode === "missing-id" ? 2 : 3)
+      expect(MockWebSocket.instances).toHaveLength(2)
+      expect(continuationRequest(1, 0).previous_response_id).toBeUndefined()
+      expect(continuationRequest(1, 0).input).toEqual(input)
+    })
+  },
+  15000,
+)
+
+test("a cancelled interruption waiter releases its slot for the next request", async () => {
+  await withAffinity("cancel-interrupt-waiter", async () => {
+    const { controller, socket, input, stream } = await startInterruptibleTurn()
+    emitInterruptibleResponseCreated(socket)
+    controller.abort()
+    await waitFor(() => socket.sent.length === 3)
+
+    const waiter = new AbortController()
+    const waiting = sendInterruptibleTurn(input, waiter.signal)
+    await delay(0)
+    waiter.abort()
+    const successor = sendInterruptibleTurn(input)
+    await delay(0)
+    expect(await waiting).toEqual([])
+    expect(MockWebSocket.instances).toHaveLength(1)
+    expect(socket.sent).toHaveLength(3)
+    socket.emitMessage(JSON.stringify(interruptAcknowledgement))
+    socket.emitMessage(JSON.stringify(interruptedTerminal))
+    await waitFor(() => socket.sent.length === 4)
+    expect(continuationRequest(0, 3)).toMatchObject({
+      previous_response_id: "resp-1",
+      input: [...continuationInput],
+    })
+    socket.completeLatestResponse()
+    await Promise.all([stream, successor])
+    expect(MockWebSocket.instances).toHaveLength(1)
+  })
+})
+
+test("retries full input if the last completed ID is unavailable after interruption", async () => {
+  await withAffinity("interrupt-continuation-miss", async () => {
+    const { controller, socket, input, stream } = await startInterruptibleTurn()
+    emitInterruptibleResponseCreated(socket)
+    controller.abort()
+    await waitFor(() => socket.sent.length === 3)
+
+    MockWebSocket.continuationError = { code: "previous_response_not_found" }
+    MockWebSocket.autoComplete = true
+    const resent = sendInterruptibleTurn(input)
+    await delay(0)
+    expect(MockWebSocket.instances).toHaveLength(1)
+    socket.emitMessage(JSON.stringify(interruptAcknowledgement))
+    socket.emitMessage(JSON.stringify(interruptedTerminal))
+
+    expect((await resent).some((chunk) => chunk.event === "error")).toBe(false)
+    await stream
+    expect(continuationRequest(0, 3).previous_response_id).toBe("resp-1")
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(continuationRequest(1, 0).previous_response_id).toBeUndefined()
+    expect(continuationRequest(1, 0).input).toEqual(input)
+  })
+})

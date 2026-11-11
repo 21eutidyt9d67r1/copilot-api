@@ -4,14 +4,15 @@ import { z } from "zod"
 import type {
   ChatCompletionChunk,
   ChatCompletionResponse,
+  Delta,
 } from "~/lib/types/chat-completions"
 
 import { type AnthropicStreamState } from "~/lib/types/anthropic"
-import { translateToAnthropic } from "~/routes/messages/non-stream-translation"
+import { translateToAnthropic } from "~/routes/messages/completions-translation"
 import {
   flushPendingAnthropicStreamEvents,
   translateChunkToAnthropicEvents,
-} from "~/routes/messages/stream-translation"
+} from "~/routes/messages/completions-stream-translation"
 
 const anthropicUsageSchema = z.object({
   input_tokens: z.number().int(),
@@ -410,6 +411,242 @@ describe("OpenAI to Anthropic Streaming Response Translation", () => {
 })
 
 describe("OpenAI stream interleaved tool/content translation", () => {
+  test.each([false, true])(
+    "serializes interleaved tool arguments with declarations in one chunk=%s",
+    (sameChunk) => {
+      const streamState: AnthropicStreamState = {
+        messageStartSent: false,
+        messageCompleted: false,
+        contentBlockIndex: 0,
+        contentBlockOpen: false,
+        toolCalls: {},
+        thinkingBlockOpen: false,
+      }
+      const toolCalls: NonNullable<Delta["tool_calls"]> = [
+        {
+          index: 0,
+          id: "call_weather",
+          type: "function",
+          function: { name: "get_weather", arguments: '{"city":' },
+        },
+        {
+          index: 1,
+          id: "call_time",
+          type: "function",
+          function: { name: "get_time", arguments: '{"zone":' },
+        },
+        {
+          index: 2,
+          id: "call_search",
+          type: "function",
+          function: { name: "search", arguments: "" },
+        },
+      ]
+      const deltas: Array<Delta> = [
+        { content: "Checking." },
+        ...(sameChunk ?
+          [{ tool_calls: toolCalls }]
+        : toolCalls.map((toolCall) => ({ tool_calls: [toolCall] }))),
+        { content: "Done." },
+        {
+          tool_calls: [
+            { index: 1, function: { arguments: '"UTC"}' } },
+            { index: 0, function: { arguments: '"Paris"}' } },
+          ],
+        },
+        {
+          tool_calls: [
+            { index: 2, function: { arguments: sameChunk ? "{}" : "" } },
+          ],
+        },
+      ]
+      const chunks: Array<ChatCompletionChunk> = [...deltas, {}].map(
+        (delta, index) => ({
+          id: "chatcmpl-parallel-tools",
+          object: "chat.completion.chunk",
+          created: 0,
+          model: "test-model",
+          choices: [
+            {
+              index: 0,
+              delta,
+              finish_reason: index === deltas.length ? "tool_calls" : null,
+              logprobs: null,
+            },
+          ],
+        }),
+      )
+      const translatedChunks = chunks.map((chunk) =>
+        translateChunkToAnthropicEvents(chunk, streamState),
+      )
+      expect(translatedChunks[1]).toContainEqual({
+        type: "content_block_delta",
+        index: 1,
+        delta: { type: "input_json_delta", partial_json: '{"city":' },
+      })
+      const events = translatedChunks.flat()
+      events.push(...flushPendingAnthropicStreamEvents(streamState))
+
+      let openIndex: number | undefined
+      const inputs = new Map<number, string>()
+      const names: Array<string> = []
+      for (const event of events) {
+        if (event.type === "content_block_start") {
+          expect(openIndex).toBeUndefined()
+          openIndex = event.index
+          if (event.content_block.type === "tool_use") {
+            names.push(event.content_block.name)
+            inputs.set(event.index, "")
+          }
+        } else if (event.type === "content_block_delta") {
+          expect(openIndex).toBe(event.index)
+          if (event.delta.type === "input_json_delta") {
+            inputs.set(
+              event.index,
+              inputs.get(event.index)! + event.delta.partial_json,
+            )
+          }
+        } else if (event.type === "content_block_stop") {
+          expect(openIndex).toBe(event.index)
+          openIndex = undefined
+        }
+      }
+      expect(openIndex).toBeUndefined()
+      expect(names).toEqual(["get_weather", "get_time", "search"])
+      expect(
+        [...inputs.values()].map(
+          (input) => JSON.parse(input || "{}") as unknown,
+        ),
+      ).toEqual([{ city: "Paris" }, { zone: "UTC" }, {}])
+      expect(events.at(-1)?.type).toBe("message_stop")
+    },
+  )
+
+  test("emits text before a tool call when both start in the same chunk", () => {
+    const streamState: AnthropicStreamState = {
+      messageStartSent: false,
+      messageCompleted: false,
+      contentBlockIndex: 0,
+      contentBlockOpen: false,
+      toolCalls: {},
+      thinkingBlockOpen: false,
+    }
+    const chunks: Array<ChatCompletionChunk> = [
+      {
+        id: "chatcmpl-be6d5639-41fd-44c4-9a16-d8c4ce48ded9",
+        object: "chat.completion.chunk",
+        created: 1790258959,
+        model: "deepseek-v4.1-flash",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              content: "）**",
+              tool_calls: [
+                {
+                  id: "call_1f4a0f06a6d4487da8350d28",
+                  type: "function",
+                  index: 0,
+                  function: { name: "read", arguments: "" },
+                },
+              ],
+              reasoning_content: "",
+            },
+            logprobs: null,
+            finish_reason: null,
+          },
+        ],
+        usage: null,
+      },
+      {
+        id: "chatcmpl-be6d5639-41fd-44c4-9a16-d8c4ce48ded9",
+        object: "chat.completion.chunk",
+        created: 1790258959,
+        model: "deepseek-v4.1-flash",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [{ index: 0, function: { arguments: "{}" } }],
+            },
+            logprobs: null,
+            finish_reason: null,
+          },
+        ],
+        usage: null,
+      },
+      {
+        id: "chatcmpl-be6d5639-41fd-44c4-9a16-d8c4ce48ded9",
+        object: "chat.completion.chunk",
+        created: 1790258959,
+        model: "deepseek-v4.1-flash",
+        choices: [
+          {
+            index: 0,
+            delta: {},
+            logprobs: null,
+            finish_reason: "tool_calls",
+          },
+        ],
+        usage: null,
+      },
+    ]
+
+    const translatedStream = chunks.flatMap((chunk) =>
+      translateChunkToAnthropicEvents(chunk, streamState),
+    )
+    translatedStream.push(...flushPendingAnthropicStreamEvents(streamState))
+
+    expect(translatedStream).toEqual([
+      {
+        type: "message_start",
+        message: {
+          id: "chatcmpl-be6d5639-41fd-44c4-9a16-d8c4ce48ded9",
+          type: "message",
+          role: "assistant",
+          content: [],
+          model: "deepseek-v4.1-flash",
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 0, output_tokens: 0 },
+        },
+      },
+      {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "text", text: "" },
+      },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "）**" },
+      },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "content_block_start",
+        index: 1,
+        content_block: {
+          type: "tool_use",
+          id: "call_1f4a0f06a6d4487da8350d28",
+          name: "read",
+          input: {},
+        },
+      },
+      {
+        type: "content_block_delta",
+        index: 1,
+        delta: { type: "input_json_delta", partial_json: "{}" },
+      },
+      { type: "content_block_stop", index: 1 },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "tool_use", stop_sequence: null },
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+      { type: "message_stop" },
+    ])
+  })
+
   test("should defer content while a tool call is still streaming", () => {
     const openAIStream: Array<ChatCompletionChunk> = [
       {
@@ -857,6 +1094,128 @@ describe("OpenAI usage-only stream translation", () => {
 
     expect(streamState.messageCompleted).toBe(true)
     expect(translatedStream.at(-1)).toEqual({ type: "message_stop" })
+  })
+
+  test.each(["stop", "length"] as const)(
+    "closes a reasoning-only block before completing with %s",
+    (finishReason) => {
+      for (const sameChunk of [true, false]) {
+        for (const separateUsage of [true, false]) {
+          const streamState: AnthropicStreamState = {
+            messageStartSent: false,
+            messageCompleted: false,
+            contentBlockIndex: 0,
+            contentBlockOpen: false,
+            toolCalls: {},
+            thinkingBlockOpen: false,
+          }
+          const makeChunk = (
+            delta: Delta,
+            finish: ChatCompletionChunk["choices"][number]["finish_reason"],
+          ): ChatCompletionChunk => ({
+            id: "cmpl-reasoning-only",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "kimi-k3",
+            choices: [
+              { index: 0, delta, finish_reason: finish, logprobs: null },
+            ],
+          })
+          const finishChunk = makeChunk(
+            {
+              ...(sameChunk ? { reasoning_content: "thought" } : {}),
+              reasoning_opaque: "thinking-signature",
+            },
+            finishReason,
+          )
+          const usage = {
+            prompt_tokens: 12,
+            completion_tokens: 4,
+            total_tokens: 16,
+          }
+          if (!separateUsage) finishChunk.usage = usage
+          const chunks =
+            sameChunk ?
+              [finishChunk]
+            : [makeChunk({ reasoning_content: "thought" }, null), finishChunk]
+          const events = chunks.flatMap((chunk) =>
+            translateChunkToAnthropicEvents(chunk, streamState),
+          )
+          expect(streamState.thinkingBlockOpen).toBe(false)
+          if (separateUsage) {
+            expect(streamState.messageCompleted).toBe(false)
+            events.push(
+              ...translateChunkToAnthropicEvents(
+                { ...finishChunk, choices: [], usage },
+                streamState,
+              ),
+            )
+          }
+          events.push(...flushPendingAnthropicStreamEvents(streamState))
+          expect(events.map((event) => event.type)).toEqual([
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+          ])
+          expect(events[3]).toEqual({
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "signature_delta", signature: "thinking-signature" },
+          })
+          expect(events[5]).toMatchObject({
+            delta: {
+              stop_reason:
+                finishReason === "length" ? "max_tokens" : "end_turn",
+            },
+            usage: { input_tokens: 12, output_tokens: 4 },
+          })
+          expect(streamState.contentBlockIndex).toBe(1)
+          expect(streamState.messageCompleted).toBe(true)
+        }
+      }
+    },
+  )
+
+  test("closes reasoning-only output without a signature when flushing a valid finish", () => {
+    const streamState: AnthropicStreamState = {
+      messageStartSent: false,
+      messageCompleted: false,
+      contentBlockIndex: 0,
+      contentBlockOpen: false,
+      toolCalls: {},
+      thinkingBlockOpen: false,
+    }
+    const events = translateChunkToAnthropicEvents(
+      {
+        id: "cmpl-thinking-finish",
+        object: "chat.completion.chunk",
+        created: 0,
+        model: "kimi-k3",
+        choices: [
+          {
+            index: 0,
+            delta: { reasoning: "thought" },
+            finish_reason: "length",
+            logprobs: null,
+          },
+        ],
+      },
+      streamState,
+    )
+    expect(streamState.thinkingBlockOpen).toBe(false)
+    expect(streamState.messageCompleted).toBe(false)
+    expect(events.at(-1)).toEqual({ type: "content_block_stop", index: 0 })
+    expect(events.at(-2)).toMatchObject({
+      delta: { type: "signature_delta", signature: "" },
+    })
+    expect(
+      flushPendingAnthropicStreamEvents(streamState).map((event) => event.type),
+    ).toEqual(["message_delta", "message_stop"])
+    expect(streamState.messageCompleted).toBe(true)
   })
 
   test("should keep the stream incomplete when interrupted during thinking output", () => {

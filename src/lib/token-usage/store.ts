@@ -1,6 +1,11 @@
 import consola from "consola"
 import path from "node:path"
 
+import type { RequestTiming } from "~/lib/request-context"
+import {
+  getTokenUsageRetentionDays,
+  resolveTokenUsageRetentionDays,
+} from "~/lib/config-store"
 import { PATHS } from "~/lib/paths"
 import { registerProcessCleanup } from "~/lib/process-cleanup"
 import {
@@ -14,9 +19,12 @@ export type TokenUsageSource = "copilot" | "provider"
 export type TokenUsageEndpoint =
   | "chat_completions"
   | "embeddings"
+  | "images_generations"
+  | "images_edits"
   | "messages"
   | "provider_messages"
   | "responses"
+  | "videos_generations"
 
 export type TokenUsagePeriod =
   | "today"
@@ -31,9 +39,16 @@ export interface UsageTokens {
   cache_read_input_tokens?: number | null
   cost?: number | null
   input_tokens?: number | null
+  input_tokens_details?: ImageTokenDetails
   output_tokens?: number | null
+  output_tokens_details?: ImageTokenDetails
   total_nano_aiu?: number | null
   total_tokens?: number | null
+}
+
+export interface ImageTokenDetails {
+  image_tokens?: number
+  text_tokens?: number
 }
 
 export interface TokenUsageCost {
@@ -46,7 +61,14 @@ export interface TokenUsageEventCost extends TokenUsageCost {
   source: string
 }
 
-export interface PersistedTokenUsageEvent {
+export interface TokenUsageTiming {
+  request_id: string | null
+  first_token_ms: number | null
+  duration_ms: number | null
+  request_outcome: RequestTiming["outcome"]
+}
+
+export interface PersistedTokenUsageEvent extends TokenUsageTiming {
   cache_creation_input_tokens: number
   cache_read_input_tokens: number
   cost_currency: string | null
@@ -64,7 +86,9 @@ export interface PersistedTokenUsageEvent {
   total_nano_aiu: number | null
   total_tokens: number
   trace_id: string
+  user_agent: string
   user_id: string
+  upstream_request_id?: string | null
 }
 
 export interface TokenUsageTotals {
@@ -79,10 +103,17 @@ export interface TokenUsageTotals {
 }
 
 export interface TokenUsageModelSummary extends TokenUsageTotals {
+  average_first_token_ms: number | null
+  output_tokens_per_second: number | null
   model: string
 }
 
-export interface TokenUsageEventRecord {
+export interface TokenUsageSessionSummary extends TokenUsageTotals {
+  session_id: string
+}
+
+export interface TokenUsageEventRecord extends TokenUsageTiming {
+  output_tokens_per_second: number | null
   cache_creation_input_tokens: number
   cache_read_input_tokens: number
   cost: TokenUsageEventCost | null
@@ -99,6 +130,7 @@ export interface TokenUsageEventRecord {
   total_nano_aiu: number | null
   total_tokens: number
   trace_id: string
+  user_agent: string
   user_id: string
 }
 
@@ -135,8 +167,8 @@ export interface TokenUsageDailySummary {
   totals: TokenUsageTotals
 }
 
-export interface TokenUsageEventsPage {
-  items: Array<TokenUsageEventRecord>
+interface TokenUsagePage<T> {
+  items: Array<T>
   page: number
   page_size: number
   period: TokenUsagePeriod
@@ -150,11 +182,18 @@ export interface TokenUsageEventsPage {
   total_pages: number
 }
 
+export type TokenUsageEventsPage = TokenUsagePage<TokenUsageEventRecord>
+export type TokenUsageSessionsPage = TokenUsagePage<TokenUsageSessionSummary>
+
 const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
 const DEFAULT_DB_FILENAME = "copilot-api.sqlite"
 const COST_NANOS_PER_UNIT = 1_000_000_000
+const TOKEN_USAGE_RETENTION_INTERVAL_MS = 24 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
 
 let writeQueue: Promise<void> = Promise.resolve()
+let retentionTimer: ReturnType<typeof setInterval> | undefined
+let retentionStarted = false
 
 function getDbPath(): string {
   return (
@@ -186,6 +225,7 @@ function initializeTokenUsageDb(db: SqliteDatabase): void {
       trace_id TEXT NOT NULL,
       session_id TEXT NOT NULL DEFAULT '',
       user_id TEXT NOT NULL DEFAULT '',
+      user_agent TEXT NOT NULL DEFAULT '',
       source TEXT NOT NULL,
       endpoint TEXT NOT NULL,
       provider_name TEXT,
@@ -202,11 +242,25 @@ function initializeTokenUsageDb(db: SqliteDatabase): void {
     )
   `)
   ensureColumn(db, "user_id", "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(db, "user_agent", "TEXT NOT NULL DEFAULT ''")
   ensureColumn(db, "total_tokens", "INTEGER NOT NULL DEFAULT 0")
   ensureColumn(db, "total_nano_aiu", "INTEGER")
   ensureColumn(db, "cost_currency", "TEXT")
   ensureColumn(db, "total_cost_nanos", "INTEGER")
   ensureColumn(db, "cost_source", "TEXT")
+  ensureColumn(db, "request_id", "TEXT")
+  ensureColumn(db, "upstream_request_id", "TEXT")
+  ensureColumn(db, "first_token_ms", "REAL")
+  ensureColumn(db, "duration_ms", "REAL")
+  ensureColumn(db, "request_outcome", "TEXT")
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_token_usage_events_upstream_request
+    ON token_usage_events(source, provider_name, endpoint, upstream_request_id)
+  `)
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_token_usage_events_request_id
+    ON token_usage_events(request_id)
+  `)
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_token_usage_events_created_at_ms
     ON token_usage_events(created_at_ms)
@@ -306,8 +360,15 @@ async function writeTokenUsageEvent(
         total_nano_aiu,
         cost_currency,
         total_cost_nanos,
-        cost_source
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cost_source,
+        request_id,
+        upstream_request_id,
+        first_token_ms,
+        duration_ms,
+        request_outcome,
+        user_agent
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source, provider_name, endpoint, upstream_request_id) DO NOTHING
     `,
   ).run(
     event.created_at_ms,
@@ -328,6 +389,12 @@ async function writeTokenUsageEvent(
     event.cost_currency,
     event.total_cost_nanos,
     event.cost_source,
+    event.request_id,
+    event.upstream_request_id ?? null,
+    event.first_token_ms,
+    event.duration_ms,
+    event.request_outcome,
+    event.user_agent,
   )
 }
 
@@ -340,6 +407,27 @@ export function enqueueTokenUsageWrite(event: PersistedTokenUsageEvent): void {
     .then(() => writeTokenUsageEvent(event))
     .catch((error: unknown) => {
       consola.warn("Failed to record token usage", error)
+    })
+}
+
+// Share the insert queue: early usage is preserved, then completed with timing.
+// Late usage carries the final snapshot directly, without a pending-request map.
+export function enqueueTokenUsageTiming(timing: RequestTiming): void {
+  if (!isTokenUsageStorageEnabled()) return
+  const { id, firstTokenMs, durationMs, outcome } = timing
+  writeQueue = writeQueue
+    .then(async () => {
+      const db = await getDb()
+      db.prepare(
+        `
+      UPDATE token_usage_events
+      SET first_token_ms = ?, duration_ms = ?, request_outcome = ?
+      WHERE request_id = ?
+    `,
+      ).run(firstTokenMs, durationMs, outcome, id)
+    })
+    .catch((error: unknown) => {
+      consola.warn("Failed to record token usage timing", error)
     })
 }
 
@@ -669,6 +757,14 @@ function modelSummaryFromRow(
 ): TokenUsageModelSummary {
   return {
     ...totalsFromRow(row, costs),
+    average_first_token_ms: nullableNumberFromRow(
+      row,
+      "average_first_token_ms",
+    ),
+    output_tokens_per_second: nullableNumberFromRow(
+      row,
+      "output_tokens_per_second",
+    ),
     model: typeof row.model === "string" ? row.model : "unknown",
   }
 }
@@ -686,10 +782,37 @@ function nullableStringFromRow(
   return typeof value === "string" ? value : null
 }
 
+function outputTokensPerSecond(row: Record<string, unknown>): number | null {
+  const first = nullableNumberFromRow(row, "first_token_ms")
+  const duration = nullableNumberFromRow(row, "duration_ms")
+  const output = numberFromRow(row, "output_tokens")
+  // A row cannot attribute shared request time to just one of multiple calls.
+  if (
+    row.request_outcome !== "completed"
+    || row.usage_event_count !== 1
+    || first === null
+    || first < 0
+    || duration === null
+    || duration <= first
+    || output <= 0
+  )
+    return null
+  const rate = (output * 1000) / (duration - first)
+  return Number.isFinite(rate) ? rate : null
+}
+
 function usageEventFromRow(
   row: Record<string, unknown>,
 ): TokenUsageEventRecord {
   return {
+    request_id: nullableStringFromRow(row, "request_id"),
+    first_token_ms: nullableNumberFromRow(row, "first_token_ms"),
+    duration_ms: nullableNumberFromRow(row, "duration_ms"),
+    request_outcome: nullableStringFromRow(
+      row,
+      "request_outcome",
+    ) as RequestTiming["outcome"],
+    output_tokens_per_second: outputTokensPerSecond(row),
     cache_creation_input_tokens: numberFromRow(
       row,
       "cache_creation_input_tokens",
@@ -710,6 +833,7 @@ function usageEventFromRow(
     total_tokens: numberFromRow(row, "total_tokens"),
     trace_id: stringFromRow(row, "trace_id"),
     user_id: stringFromRow(row, "user_id"),
+    user_agent: stringFromRow(row, "user_agent"),
   }
 }
 
@@ -826,29 +950,17 @@ function getModelCostMap(
   return costMap
 }
 
-function getModelSummaries(
+function getSessionSummaries(
   db: SqliteDatabase,
   range: { endMs: number; startMs: number },
-): Array<TokenUsageModelSummary> {
-  const costMap = getModelCostMap(db, range)
-  return getModelRows(db, range).map((row) => {
-    const model = stringFromRow(row, "model") || "unknown"
-    return modelSummaryFromRow(row, costMap.get(model) ?? [])
-  })
-}
-
-function getDailyModelSummaries(
-  db: SqliteDatabase,
-  range: { endMs: number; startMs: number },
-): Map<string, Array<TokenUsageModelSummary>> {
-  const usageDate =
-    "strftime('%Y-%m-%d', created_at_ms / 1000.0, 'unixepoch', 'localtime')"
+  limit: number,
+  offset: number,
+): Array<TokenUsageSessionSummary> {
   const rows = db
     .prepare(
       `
     SELECT
-      ${usageDate} AS usage_date,
-      model,
+      session_id,
       COUNT(*) AS request_count,
       COALESCE(SUM(input_tokens), 0) AS input_tokens,
       COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -858,29 +970,191 @@ function getDailyModelSummaries(
       COALESCE(SUM(total_tokens), 0) AS total_tokens
     FROM token_usage_events
     WHERE created_at_ms >= ? AND created_at_ms < ?
-    GROUP BY usage_date, model
-    ORDER BY usage_date ASC, total_tokens DESC, model ASC
+    GROUP BY session_id
+    ORDER BY total_tokens DESC, session_id ASC
+    LIMIT ? OFFSET ?
   `,
     )
-    .all(range.startMs, range.endMs) as Array<Record<string, unknown>>
+    .all(range.startMs, range.endMs, limit, offset) as Array<
+    Record<string, unknown>
+  >
+  const sessionIds = rows.map((row) => stringFromRow(row, "session_id"))
   const costRows = db
     .prepare(
       `
     SELECT
-      ${usageDate} AS usage_date,
-      model,
+      session_id,
       cost_currency,
       COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
     FROM token_usage_events
-    WHERE created_at_ms >= ?
+    WHERE
+      created_at_ms >= ?
       AND created_at_ms < ?
+      AND session_id IN (${sessionIds.map(() => "?").join(", ")})
       AND cost_currency IS NOT NULL
       AND total_cost_nanos IS NOT NULL
-    GROUP BY usage_date, model, cost_currency
-    ORDER BY usage_date ASC, model ASC, cost_currency ASC
+    GROUP BY session_id, cost_currency
+    ORDER BY session_id ASC, cost_currency ASC
   `,
     )
-    .all(range.startMs, range.endMs) as Array<Record<string, unknown>>
+    .all(range.startMs, range.endMs, ...sessionIds) as Array<
+    Record<string, unknown>
+  >
+  const costMap = new Map<string, Array<TokenUsageCost>>()
+  for (const row of costRows) {
+    const cost = costFromRow(row)
+    if (cost) {
+      const id = stringFromRow(row, "session_id")
+      costMap.set(id, [...(costMap.get(id) ?? []), cost])
+    }
+  }
+
+  return rows.map((row) => {
+    const session_id = stringFromRow(row, "session_id")
+    return {
+      ...totalsFromRow(row, costMap.get(session_id) ?? []),
+      session_id,
+    }
+  })
+}
+
+// Expand candidate IDs through the request index before grouping. A request
+// contributes once even when usage arrives in several rows. Mixed-model calls
+// and requests crossing a bucket boundary have no unambiguous per-model timing.
+function getModelTimingRows(
+  db: SqliteDatabase,
+  intervals: Array<{ date: string; endMs: number; startMs: number }>,
+): Array<Record<string, unknown>> {
+  if (intervals.length === 0) return []
+  return db
+    .prepare(
+      `
+    WITH selected_requests AS (
+      SELECT DISTINCT request_id FROM token_usage_events
+      WHERE created_at_ms >= ? AND created_at_ms < ? AND request_id IS NOT NULL
+    -- The bucket join would otherwise re-run request grouping for every day.
+    ), requests AS MATERIALIZED (
+      SELECT e.request_id, MIN(e.model) AS model,
+        MIN(e.created_at_ms) AS first_usage_at_ms,
+        MAX(e.created_at_ms) AS last_usage_at_ms,
+        SUM(e.output_tokens) AS output_tokens,
+        MAX(e.first_token_ms) AS first_token_ms,
+        MAX(e.duration_ms) AS duration_ms
+      FROM selected_requests r JOIN token_usage_events e USING (request_id)
+      GROUP BY e.request_id
+      HAVING COUNT(DISTINCT e.model) = 1
+        AND COUNT(e.first_token_ms) = COUNT(*)
+        AND COUNT(e.duration_ms) = COUNT(*)
+        AND COUNT(e.request_outcome) = COUNT(*)
+        AND MIN(e.request_outcome) = 'completed'
+        AND MAX(e.request_outcome) = 'completed'
+        AND MIN(e.first_token_ms) >= 0
+        AND MIN(e.duration_ms) >= MAX(e.first_token_ms)
+    ), buckets(usage_date, start_ms, end_ms) AS (VALUES ${intervals.map(() => "(?, ?, ?)").join(", ")})
+    SELECT buckets.usage_date, model,
+      AVG(first_token_ms) AS average_first_token_ms,
+      1000.0 * SUM(CASE WHEN duration_ms > first_token_ms AND output_tokens > 0 THEN output_tokens END)
+        / SUM(CASE WHEN duration_ms > first_token_ms AND output_tokens > 0 THEN duration_ms - first_token_ms END)
+        AS output_tokens_per_second
+    FROM requests JOIN buckets
+      ON first_usage_at_ms >= start_ms AND last_usage_at_ms < end_ms
+    GROUP BY buckets.usage_date, model
+  `,
+    )
+    .all(
+      intervals[0].startMs,
+      intervals[intervals.length - 1].endMs,
+      ...intervals.flatMap(({ date, startMs, endMs }) => [
+        date,
+        startMs,
+        endMs,
+      ]),
+    ) as Array<Record<string, unknown>>
+}
+
+function getModelSummaries(
+  db: SqliteDatabase,
+  range: { endMs: number; startMs: number },
+): Array<TokenUsageModelSummary> {
+  const costMap = getModelCostMap(db, range)
+  const timings = new Map(
+    getModelTimingRows(db, [{ date: "", ...range }]).map((row) => [
+      stringFromRow(row, "model"),
+      row,
+    ]),
+  )
+  return getModelRows(db, range).map((row) => {
+    const model = stringFromRow(row, "model") || "unknown"
+    return modelSummaryFromRow(
+      { ...row, ...timings.get(model) },
+      costMap.get(model) ?? [],
+    )
+  })
+}
+
+function getDailyModelSummaries(
+  db: SqliteDatabase,
+  intervals: Array<{ date: string; endMs: number; startMs: number }>,
+): Map<string, Array<TokenUsageModelSummary>> {
+  if (intervals.length === 0) {
+    return new Map()
+  }
+
+  // Bucket events by the same local-day intervals the response reports.
+  // SQLite's 'localtime' follows the C library timezone, which can disagree
+  // with the JavaScript runtime (bun test forces UTC; images without tzdata
+  // ignore TZ), putting events in the wrong day.
+  const usageDays = `usage_days(usage_date, day_start_ms, day_end_ms) AS (VALUES ${intervals
+    .map(() => "(?, ?, ?)")
+    .join(", ")})`
+  const dayParams = intervals.flatMap((interval) => [
+    interval.date,
+    interval.startMs,
+    interval.endMs,
+  ])
+  const rows = db
+    .prepare(
+      `
+    WITH ${usageDays}
+    SELECT
+      usage_days.usage_date AS usage_date,
+      model,
+      COUNT(*) AS request_count,
+      COALESCE(SUM(input_tokens), 0) AS input_tokens,
+      COALESCE(SUM(output_tokens), 0) AS output_tokens,
+      COALESCE(SUM(cache_read_input_tokens), 0) AS cache_read_input_tokens,
+      COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens,
+      SUM(total_nano_aiu) AS total_nano_aiu,
+      COALESCE(SUM(total_tokens), 0) AS total_tokens
+    FROM usage_days
+    JOIN token_usage_events
+      ON created_at_ms >= usage_days.day_start_ms
+      AND created_at_ms < usage_days.day_end_ms
+    GROUP BY usage_days.usage_date, model
+    ORDER BY usage_days.usage_date ASC, total_tokens DESC, model ASC
+  `,
+    )
+    .all(...dayParams) as Array<Record<string, unknown>>
+  const costRows = db
+    .prepare(
+      `
+    WITH ${usageDays}
+    SELECT
+      usage_days.usage_date AS usage_date,
+      model,
+      cost_currency,
+      COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
+    FROM usage_days
+    JOIN token_usage_events
+      ON created_at_ms >= usage_days.day_start_ms
+      AND created_at_ms < usage_days.day_end_ms
+    WHERE cost_currency IS NOT NULL
+      AND total_cost_nanos IS NOT NULL
+    GROUP BY usage_days.usage_date, model, cost_currency
+    ORDER BY usage_days.usage_date ASC, model ASC, cost_currency ASC
+  `,
+    )
+    .all(...dayParams) as Array<Record<string, unknown>>
   const costsByDateAndModel = new Map<string, Array<TokenUsageCost>>()
   for (const row of costRows) {
     const date = stringFromRow(row, "usage_date")
@@ -897,6 +1171,12 @@ function getDailyModelSummaries(
     ])
   }
 
+  const timings = new Map(
+    getModelTimingRows(db, intervals).map((row) => [
+      `${stringFromRow(row, "usage_date")}\u0000${stringFromRow(row, "model")}`,
+      row,
+    ]),
+  )
   const summariesByDate = new Map<string, Array<TokenUsageModelSummary>>()
   for (const row of rows) {
     const date = stringFromRow(row, "usage_date")
@@ -908,7 +1188,7 @@ function getDailyModelSummaries(
     const summaries = summariesByDate.get(date) ?? []
     summaries.push(
       modelSummaryFromRow(
-        row,
+        { ...row, ...timings.get(`${date}\u0000${model}`) },
         costsByDateAndModel.get(`${date}\u0000${model}`) ?? [],
       ),
     )
@@ -967,7 +1247,7 @@ export async function getTokenUsageDailySummary(
   const db = await getDb()
   const range = getPeriodRangeFromDb(db, period)
   const intervals = createDailyIntervals(range)
-  const dailySummaries = getDailyModelSummaries(db, range)
+  const dailySummaries = getDailyModelSummaries(db, intervals)
 
   return {
     byModel: getModelSummaries(db, range),
@@ -1028,7 +1308,14 @@ export async function getTokenUsageEventsPage(input: {
       total_tokens,
       cost_currency,
       total_cost_nanos,
-      cost_source
+      cost_source,
+      request_id,
+      first_token_ms,
+      duration_ms,
+      request_outcome,
+      user_agent,
+      (SELECT COUNT(*) FROM token_usage_events sibling
+        WHERE sibling.request_id = token_usage_events.request_id) AS usage_event_count
     FROM token_usage_events
     WHERE created_at_ms >= ? AND created_at_ms < ?
     ORDER BY created_at_ms DESC, id DESC
@@ -1057,7 +1344,99 @@ export async function getTokenUsageEventsPage(input: {
   }
 }
 
+export async function getTokenUsageSessionsPage(input: {
+  page: number
+  pageSize: number
+  period: TokenUsagePeriod
+}): Promise<TokenUsageSessionsPage> {
+  const page = Math.max(1, Math.floor(input.page))
+  const pageSize = Math.min(100, Math.max(1, Math.floor(input.pageSize)))
+  if (!isTokenUsageStorageEnabled()) {
+    return { ...createEmptyEventsPage(input), items: [] }
+  }
+
+  await flushTokenUsageEvents()
+  const db = await getDb()
+  const range = getPeriodRangeFromDb(db, input.period)
+  const totalRow = db
+    .prepare(
+      `
+    SELECT COUNT(DISTINCT session_id) AS total
+    FROM token_usage_events
+    WHERE created_at_ms >= ? AND created_at_ms < ?
+  `,
+    )
+    .get(range.startMs, range.endMs) as Record<string, unknown> | undefined
+  const total = numberFromRow(totalRow, "total")
+
+  return {
+    items: getSessionSummaries(db, range, pageSize, (page - 1) * pageSize),
+    page,
+    page_size: pageSize,
+    period: input.period,
+    range: rangePayload(range),
+    total,
+    total_pages: Math.max(1, Math.ceil(total / pageSize)),
+  }
+}
+
+export async function pruneTokenUsageEvents(options?: {
+  nowMs?: number
+  retentionDays?: number | null
+}): Promise<number> {
+  const retentionDays = resolveTokenUsageRetentionDays(
+    options && "retentionDays" in options ?
+      options.retentionDays
+    : getTokenUsageRetentionDays(),
+  )
+  if (retentionDays === null || !isTokenUsageStorageEnabled()) {
+    return 0
+  }
+
+  await flushTokenUsageEvents()
+  const nowMs = options?.nowMs ?? Date.now()
+  const cutoffMs = nowMs - retentionDays * DAY_MS
+  let deleted = 0
+  const task = writeQueue.then(async () => {
+    const db = await getDb()
+    const result = db
+      .prepare("DELETE FROM token_usage_events WHERE created_at_ms < ?")
+      .run(cutoffMs) as { changes?: number }
+    deleted = typeof result.changes === "number" ? result.changes : 0
+  })
+  writeQueue = task.catch((error: unknown) => {
+    consola.warn("Failed to prune token usage", error)
+  })
+  await task
+  return deleted
+}
+
+export async function startTokenUsageRetention(): Promise<void> {
+  if (retentionStarted) return
+  retentionStarted = true
+  try {
+    await pruneTokenUsageEvents()
+  } catch (error) {
+    consola.warn("Failed to prune token usage", error)
+  }
+  retentionTimer = setInterval(() => {
+    void pruneTokenUsageEvents().catch((error: unknown) => {
+      consola.warn("Failed to prune token usage", error)
+    })
+  }, TOKEN_USAGE_RETENTION_INTERVAL_MS)
+  retentionTimer.unref?.()
+}
+
+function stopTokenUsageRetention(): void {
+  if (retentionTimer) {
+    clearInterval(retentionTimer)
+    retentionTimer = undefined
+  }
+  retentionStarted = false
+}
+
 export async function closeUsageStore(): Promise<void> {
+  stopTokenUsageRetention()
   await flushTokenUsageEvents()
   await tokenUsageDbStore.close({
     beforeClose: (db) => {

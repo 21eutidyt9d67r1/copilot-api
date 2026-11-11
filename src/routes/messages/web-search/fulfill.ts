@@ -32,7 +32,6 @@ import {
   generateRequestIdFromPayload,
   getRootSessionId,
   getUUID,
-  parseUserIdMetadata,
 } from "~/lib/utils"
 import type {
   ResponsesPayload,
@@ -68,6 +67,7 @@ import { debugJson } from "~/lib/logger"
 
 export const webSearchFlowDependencies = {
   createResponses: createCopilotResponses,
+  getMessageApiWebSearchModel,
   resolveProviderConfig,
   createUsageRecorder: (
     payload: AnthropicMessagesPayload,
@@ -78,7 +78,6 @@ export const webSearchFlowDependencies = {
       endpoint: "responses",
       fallbackSessionId: sessionId,
       model: webSearchModel ?? payload.model,
-      sessionId: parseUserIdMetadata(payload.metadata?.user_id).sessionId,
     }),
 }
 
@@ -231,7 +230,6 @@ export const prepareWebSearchResponsesPayload = (
   payload: AnthropicMessagesPayload,
   options: {
     model?: string
-    subagentAgentId?: string | null
   } = {},
 ): ResponsesPayload => {
   const config = extractWebSearchConfig(payload)
@@ -242,10 +240,8 @@ export const prepareWebSearchResponsesPayload = (
     stream: true,
   }
 
-  const responsesPayload = translateAnthropicMessagesToResponsesPayload(
-    switchedPayload,
-    options.subagentAgentId,
-  )
+  const responsesPayload =
+    translateAnthropicMessagesToResponsesPayload(switchedPayload)
   responsesPayload.tools = [
     buildResponsesWebSearchTool({ ...config, searchContextSize: "low" }),
   ]
@@ -336,7 +332,7 @@ export const tryHandleWebSearch = async (
   normalizeSystemMessages(payload)
 
   const route = await resolveWebSearchRoute(payload, {
-    webSearchModel: getMessageApiWebSearchModel(),
+    webSearchModel: webSearchFlowDependencies.getMessageApiWebSearchModel(),
     responsesWebSearchEnabled: isResponsesApiWebSearchEnabled(),
     resolveProviderConfig: webSearchFlowDependencies.resolveProviderConfig,
   })
@@ -347,7 +343,7 @@ export const tryHandleWebSearch = async (
   }
 
   if (route.kind === "responses") {
-    let sessionId = getRootSessionId(payload, c)
+    let sessionId = getRootSessionId()
     const requestId = generateRequestIdFromPayload(payload, sessionId)
     if (!sessionId) {
       sessionId = getUUID(requestId)
@@ -386,7 +382,6 @@ export const handleWebSearchViaResponses = async (
   // Responses web_search tool is attached to the translated payload instead.
   const responsesPayload = prepareWebSearchResponsesPayload(payload, {
     model: webSearchModel,
-    subagentAgentId: options.subagentMarker?.agent_id,
   })
 
   const selectedModel: Model | undefined = findEndpointModel(webSearchModel)

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, mock, test } from 'bun:test'
 
 import {
   configureDesktopProvider,
@@ -6,6 +6,7 @@ import {
   getDesktopCodexAccounts,
   getDesktopAuthStatus,
   loginCodexForDesktop,
+  loginXaiForDesktop,
   removeCodexAccountForDesktop,
   selectCodexAccountForDesktop,
   shouldStartInProviderMode,
@@ -13,6 +14,56 @@ import {
 import type { ProviderConfig } from '../../src/lib/config'
 
 describe('desktop provider auth', () => {
+  test.each(['__default__', 'x-goog-api-key'] as const)(
+    'configures Google with %s auth',
+    (authType) => {
+      let written: ProviderConfig | undefined
+      configureDesktopProvider(
+        {
+          provider: 'custom',
+          name: 'google',
+          type: 'google',
+          apiKey: 'google-key',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          authType,
+        },
+        {
+          getEnabledProviders: () => ['google'],
+          getRawProviderConfig: () => null,
+          setProviderConfig(_name, config) {
+            written = config
+            return config
+          },
+        },
+      )
+      expect(written).toEqual({
+        type: 'google',
+        apiKey: 'google-key',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        enabled: true,
+        ...(authType !== '__default__' && { authType }),
+      })
+    },
+  )
+  test.each([{ agentsModels: [] }, { agentsModels: ['deepseek-v4-pro'] }])(
+    'preserves quick provider Codex selection %j during reauthorization',
+    ({ agentsModels }) => {
+      let written: ProviderConfig | undefined
+      configureDesktopProvider(
+        { provider: 'deepseek', apiKey: 'new-key' },
+        {
+          getEnabledProviders: () => ['deepseek'],
+          getRawProviderConfig: () => ({ agentsModels: [...agentsModels] }),
+          setProviderConfig(_name, provider) {
+            written = provider
+            return provider
+          },
+        },
+      )
+      expect(written?.agentsModels).toEqual([...agentsModels])
+      expect(written?.apiKey).toBe('new-key')
+    },
+  )
   test('configures deepseek from the quick provider template with defaults', () => {
     let writtenProviderName = ''
     let writtenProviderConfig: ProviderConfig | undefined
@@ -64,6 +115,7 @@ describe('desktop provider auth', () => {
       {
         getEnabledProviders: () => ['custom_deepseek'],
         getRawProviderConfig: () => ({
+          agentsModels: ['deepseek-v4-pro'],
           models: {
             'deepseek-v4-pro': {
               temperature: 0.2,
@@ -88,6 +140,7 @@ describe('desktop provider auth', () => {
     expect(writtenProviderConfig).toEqual({
       apiKey: 'custom-key',
       baseUrl: 'https://custom.example/api',
+      agentsModels: ['deepseek-v4-pro'],
       enabled: true,
       models: {
         'deepseek-v4-pro': {
@@ -96,6 +149,37 @@ describe('desktop provider auth', () => {
       },
       pricingCurrency: 'CNY',
       type: 'anthropic',
+    })
+  })
+
+  test('stores the selected models.dev provider ID with its API URL', () => {
+    let writtenProviderConfig: ProviderConfig | undefined
+    configureDesktopProvider(
+      {
+        apiKey: ' catalog-key ',
+        baseUrl: 'https://api.example.com/openai/v1/',
+        modelsDevProviderId: 'catalog-provider',
+        name: 'catalog-provider',
+        provider: 'custom',
+        type: 'openai-responses',
+      },
+      {
+        getEnabledProviders: () => ['catalog-provider'],
+        getRawProviderConfig: () => null,
+        setProviderConfig(_name, provider) {
+          writtenProviderConfig = provider
+          return provider
+        },
+      },
+    )
+
+    expect(writtenProviderConfig).toEqual({
+      apiKey: 'catalog-key',
+      baseUrl: 'https://api.example.com/openai/v1',
+      enabled: true,
+      modelsDevProviderId: 'catalog-provider',
+      pricingCurrency: undefined,
+      type: 'openai-responses',
     })
   })
 
@@ -266,6 +350,30 @@ describe('desktop provider auth', () => {
     expect(writes).toBe(0)
   })
 
+  test('skips GitHub verification when builtin Copilot is disabled and falls back to other enabled providers', async () => {
+    let verifications = 0
+    const dependencies = {
+      isGitHubCopilotEnabled: () => false,
+      readToken: () => Promise.resolve('saved-token'),
+      verifyGitHubToken: () => {
+        verifications++
+        return Promise.resolve()
+      },
+    }
+    expect(
+      await getDesktopAuthStatus({
+        ...dependencies,
+        listEnabledProviders: () => ['deepseek'],
+      }),
+    ).toEqual({ success: true, mode: 'provider', providers: ['deepseek'] })
+    expect(
+      await getDesktopAuthStatus({
+        ...dependencies,
+        listEnabledProviders: () => [],
+      }),
+    ).toEqual({ success: false, mode: 'none', providers: [] })
+    expect(verifications).toBe(0)
+  })
   test('reports desktop auth status from token and provider dependencies', () => {
     expect(
       getDesktopAuthStatus({
@@ -312,13 +420,17 @@ describe('desktop provider auth', () => {
     let enableProvider: boolean | undefined
     let activateAccount: boolean | undefined
     let persistedAlias: string | undefined
+    let savingAnnounced = false
 
     const result = await loginCodexForDesktop(
       {
         alias: ' Work ',
         callbackUrlOrCode: ' callback-code ',
-        openUrl: (url) => {
+        onAuthUrl: (url) => {
           openedUrl = url
+        },
+        onSaving: () => {
+          savingAnnounced = true
         },
       },
       {
@@ -334,6 +446,7 @@ describe('desktop provider auth', () => {
           }
         },
         persistCodexCredentials: (credentials, options) => {
+          expect(savingAnnounced).toBe(true)
           persistedAccessToken = credentials.accessToken
           enableProvider = options?.enableProvider
           activateAccount = options?.activateAccount
@@ -354,6 +467,45 @@ describe('desktop provider auth', () => {
       providers: ['codex'],
       success: true,
     })
+  })
+
+  test('does not start an already cancelled Codex login', async () => {
+    const controller = new AbortController()
+    controller.abort(new Error('Cancelled'))
+    const login = mock(() => Promise.reject(new Error('Unexpected login')))
+    await expect(
+      loginCodexForDesktop(
+        { signal: controller.signal },
+        { loginCodex: login },
+      ),
+    ).rejects.toThrow('Cancelled')
+    expect(login).not.toHaveBeenCalled()
+  })
+
+  test('does not persist credentials when Codex login was cancelled', async () => {
+    const controller = new AbortController()
+    const persist = mock(() => Promise.resolve())
+    const onSaving = mock(() => {})
+    await expect(
+      loginCodexForDesktop(
+        { signal: controller.signal, onSaving },
+        {
+          loginCodex: (options) => {
+            expect(options.signal).toBe(controller.signal)
+            controller.abort(new Error('Cancelled'))
+            return Promise.resolve({
+              accessToken: 'test-access',
+              refreshToken: 'test-refresh',
+              accountId: 'acct_test',
+              expiresAt: 0,
+            })
+          },
+          persistCodexCredentials: persist,
+        },
+      ),
+    ).rejects.toThrow('Cancelled')
+    expect(persist).not.toHaveBeenCalled()
+    expect(onSaving).not.toHaveBeenCalled()
   })
 
   test('lists safe Codex account summaries through desktop auth', () => {
@@ -487,5 +639,65 @@ describe('desktop provider auth', () => {
 
     expect(error).toBeInstanceOf(Error)
     expect((error as Error).message).toBe('apiKey must be a non-empty string')
+  })
+})
+
+describe('desktop xAI login', () => {
+  test('saves credentials with an alias and returns provider mode', async () => {
+    const credentials = {
+      accessToken: 'a',
+      refreshToken: 'r',
+      expiresAt: 100,
+      accountId: 'xai-user',
+    }
+    const onAuth = mock(() => {})
+    const onSaving = mock(() => {})
+    const persist = mock(() => Promise.resolve())
+    const result = await loginXaiForDesktop(
+      { alias: ' Work ', onAuth, onSaving },
+      {
+        loginXai: (options) => {
+          options.onAuth({
+            url: 'https://auth.x.ai/device',
+            userCode: 'CODE',
+            verificationUri: 'https://auth.x.ai/device',
+            expiresAt: 100,
+          })
+          return Promise.resolve(credentials)
+        },
+        persistXaiCredentials: persist,
+        getEnabledProviders: () => ['xai'],
+      },
+    )
+    expect(result).toEqual({
+      success: true,
+      mode: 'provider',
+      providers: ['xai'],
+    })
+    expect(persist).toHaveBeenCalledWith(credentials, { alias: 'Work' })
+    expect(onAuth).toHaveBeenCalled()
+    expect(onSaving).toHaveBeenCalled()
+  })
+  test('does not save credentials after cancellation', async () => {
+    const controller = new AbortController()
+    const persist = mock(() => Promise.resolve())
+    const reason = new Error('cancelled')
+    const result: unknown = await loginXaiForDesktop(
+      { signal: controller.signal },
+      {
+        loginXai: () => {
+          controller.abort(reason)
+          return Promise.resolve({
+            accessToken: 'a',
+            refreshToken: 'r',
+            expiresAt: 100,
+            accountId: 'xai-user',
+          })
+        },
+        persistXaiCredentials: persist,
+      },
+    ).catch((error: unknown) => error)
+    expect(result).toBe(reason)
+    expect(persist).not.toHaveBeenCalled()
   })
 })

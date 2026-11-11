@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto"
 
-import type { ServerSentEventMessage } from "fetch-event-stream"
-
 import type {
   CreateResponsesReturn,
   ResponseInputContent,
@@ -11,6 +9,7 @@ import type {
   ResponsesResult,
   ResponsesStream,
   ResponsesTransport,
+  ResponseStreamEvent,
 } from "~/lib/types/responses"
 
 import {
@@ -18,38 +17,57 @@ import {
   isResponsesApiWebSocketEnabled as isConfiguredResponsesApiWebSocketEnabled,
 } from "~/lib/config"
 import { HTTPError } from "~/lib/error"
+import { getResponsesContinuationSession } from "~/lib/responses-continuation"
+import {
+  readResponsesStreamEvent,
+  type ResponsesStreamChunk,
+} from "~/lib/responses-stream-event"
+import { FULL_MODEL_CATALOG_HEADER } from "~/lib/internal-headers"
 import { state } from "~/lib/state"
 import {
-  createPooledWebSocketStream,
   createWebSocketUrl,
   type PooledWebSocketRequest,
 } from "~/services/responses-websocket"
+import { CODEX_API_BASE_URL } from "~/services/codex/constants"
+import { createContinuableResponsesWebSocketStream } from "~/services/responses-websocket-continuation"
 import {
   createResponsesSafeStream,
+  decodeResponsesWebSocketChunk,
   encodePoolKeyPart,
-  isTerminalResponsesStreamChunk,
+  getResponsesStreamTerminalDisposition,
 } from "~/services/responses-websocket-helpers"
 import { createResponsesHttpEventStream } from "~/services/responses-http"
 import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
-import { requestContext } from "~/lib/request-context"
+import {
+  requestContext,
+  setPluginRequestActualModel,
+} from "~/lib/request-context"
 import consola from "consola"
 
-export const CODEX_API_BASE_URL = "https://chatgpt.com/backend-api"
+export { CODEX_API_BASE_URL }
+
+const CODEX_RESPONSE_METADATA_EVENT = "codex.response.metadata"
+const RESPONSE_CREATED_EVENT = "response.created"
+const CODEX_USER_AGENT_VERSION_PATTERN =
+  /\bcodex(?:[-_ ][a-z0-9]+)*\/(\d+\.\d+\.\d+)(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?(?=$|[\s;)])/iu
+const CODEX_RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite"
+const CODEX_RESPONSES_LITE_METADATA_KEY =
+  "ws_request_header_x_openai_internal_codex_responses_lite"
 
 type CodexResponsesWebSocketPayload = ResponsesPayload & {
   type: "response.create"
 }
 
-type ServerSentEventChunk = ServerSentEventMessage
-
 type CodexResponsesWebSocketRequest =
   PooledWebSocketRequest<CodexResponsesWebSocketPayload>
 
 interface CodexResponsesHeaderOptions {
+  payload?: Pick<ResponsesPayload, "model" | "service_tier">
   stream?: boolean | null
 }
 
 const STRIPPED_CODEX_REQUEST_HEADERS = new Set([
+  FULL_MODEL_CATALOG_HEADER,
   "accept-encoding",
   "authorization",
   "cdn-loop",
@@ -69,7 +87,12 @@ const STRIPPED_CODEX_REQUEST_HEADERS = new Set([
   "x-forwarded-proto",
 ])
 
-const STRIPPED_CODEX_WEBSOCKET_HEADERS = new Set(["accept", "content-type"])
+const STRIPPED_CODEX_WEBSOCKET_HEADERS = new Set([
+  "accept",
+  "content-type",
+  CODEX_RESPONSES_LITE_HEADER,
+  "x-codex-turn-state",
+])
 
 const shouldForwardCodexRequestHeader = (headerName: string): boolean => {
   const headerNameLower = headerName.toLowerCase()
@@ -163,6 +186,14 @@ export function buildCodexResponsesHeaders(
     options.stream ? "text/event-stream" : "application/json",
   )
   setDefaultCodexHeader(headers, "content-type", "application/json")
+  if (options.payload) {
+    const { model, service_tier: serviceTier } = options.payload
+    const routingHint = `model=${model}`
+    headers.set(
+      "x-codex-routing-hint",
+      serviceTier ? `${routingHint};tier=${serviceTier}` : routingHint,
+    )
+  }
   return headers
 }
 
@@ -174,8 +205,21 @@ export function buildCodexRequestHeaders(requestHeaders: Headers): Headers {
   headers.set("chatgpt-account-id", accountId)
   setDefaultCodexHeader(headers, "originator", "copilot-api")
   setDefaultCodexHeader(headers, "user-agent", "copilot-api")
+  if (!headers.has("version")) {
+    const version = headers
+      .get("user-agent")
+      ?.match(CODEX_USER_AGENT_VERSION_PATTERN)?.[1]
+    if (version) {
+      headers.set("version", version)
+    }
+  }
   applyOpencodeCodexHeaders(headers)
   return headers
+}
+
+export const codexResponsesDependencies = {
+  isResponsesApiWebSocketEnabled: () =>
+    isConfiguredResponsesApiWebSocketEnabled(),
 }
 
 export function resolveCodexResponsesTransport(
@@ -183,14 +227,17 @@ export function resolveCodexResponsesTransport(
 ): ResponsesTransport {
   return (
     transport
-    ?? (isConfiguredResponsesApiWebSocketEnabled() ? "websocket" : "http")
+    ?? (codexResponsesDependencies.isResponsesApiWebSocketEnabled() ?
+      "websocket"
+    : "http")
   )
 }
 
 export function buildCodexResponsesWebSocketHeaders(
   requestHeaders: Headers,
+  options: CodexResponsesHeaderOptions = {},
 ): Record<string, string> {
-  const headers = buildCodexResponsesHeaders(requestHeaders)
+  const headers = buildCodexResponsesHeaders(requestHeaders, options)
   setDefaultCodexHeader(
     headers,
     "openai-beta",
@@ -226,11 +273,26 @@ export function prepareCodexResponsesWebSocketRequest(
   requestHeaders: Headers,
   baseUrl: string = CODEX_API_BASE_URL,
 ): CodexResponsesWebSocketRequest {
-  const headers = buildCodexResponsesWebSocketHeaders(requestHeaders)
-
+  const headers = buildCodexResponsesWebSocketHeaders(requestHeaders, {
+    payload,
+  })
+  // websocket need not x-codex-turn-state, https need this.
   return {
     headers,
     payload: buildCodexResponsesWebSocketPayload(payload),
+    preparePayload: (websocketPayload) => {
+      const clientMetadata: Record<string, string> = {
+        ...websocketPayload.client_metadata,
+        "x-codex-ws-stream-request-start-ms": Date.now().toString(),
+      }
+      const responsesLite = requestHeaders.get(CODEX_RESPONSES_LITE_HEADER)
+      if (responsesLite) {
+        clientMetadata[CODEX_RESPONSES_LITE_METADATA_KEY] = responsesLite
+      } else {
+        delete clientMetadata[CODEX_RESPONSES_LITE_METADATA_KEY]
+      }
+      return { ...websocketPayload, client_metadata: clientMetadata }
+    },
     poolKey: buildCodexResponsesWebSocketPoolKey(payload, headers, baseUrl),
     url: buildCodexResponsesWebSocketUrl(baseUrl),
   }
@@ -242,11 +304,13 @@ export async function forwardCodexResponses(
   baseUrl: string = CODEX_API_BASE_URL,
   options: {
     clientSignal?: AbortSignal
+    onResponseHeaders?: (headers: Headers) => void
     transport?: ResponsesTransport
   } = {},
 ): Promise<CreateResponsesReturn> {
   consola.log(`<-- model: ${payload.model}`)
   options.clientSignal?.throwIfAborted()
+  setPluginRequestActualModel(payload.model, "codex")
   const transport = resolveCodexResponsesTransport(options.transport)
   if (payload.stream && transport === "websocket") {
     return forwardCodexResponsesOverWebSocket(
@@ -254,19 +318,22 @@ export async function forwardCodexResponses(
       requestHeaders,
       baseUrl,
       options.clientSignal,
+      options.onResponseHeaders,
     )
   }
 
   const normalizedPayload = normalizeCodexResponsesPayload(payload)
+  const headers = buildCodexResponsesHeaders(requestHeaders, {
+    payload: normalizedPayload,
+    stream: normalizedPayload.stream,
+  })
 
   const transportConfig = getUpstreamTransportConfig()
   const response = await fetchUpstreamWithLifecycle(
     resolveCodexResponsesUrl(baseUrl),
     {
       method: "POST",
-      headers: buildCodexResponsesHeaders(requestHeaders, {
-        stream: normalizedPayload.stream,
-      }),
+      headers,
       body: JSON.stringify(normalizedPayload),
     },
     {
@@ -279,6 +346,8 @@ export async function forwardCodexResponses(
   if (!response.ok) {
     throw new HTTPError("Failed to create codex responses", response)
   }
+
+  options.onResponseHeaders?.(response.headers)
 
   if (normalizedPayload.stream) {
     return createResponsesSafeStream(createResponsesHttpEventStream(response))
@@ -422,29 +491,37 @@ const buildCodexResponsesWebSocketPoolKey = (
   headers: Record<string, string>,
   baseUrl: string,
 ): string => {
+  // Only Codex clients use thread affinity; other clients keep the full fingerprint.
+  const codexThreadId =
+    /codex/iu.test(headers["user-agent"] ?? "") ?
+      headers["thread-id"]?.trim()
+    : undefined
   const authFingerprint = createHash("sha256")
     .update(
       `${state.codexAccessToken ?? "missing-token"}:${state.codexAccountId ?? "missing-account"}`,
     )
     .digest("hex")
     .slice(0, 16)
-  const headerFingerprint = createHash("sha256")
-    .update(
-      JSON.stringify(
-        Object.entries(headers)
-          .filter(([headerName]) => !headerName.toLowerCase().includes("trace"))
-          .sort(([left], [right]) => left.localeCompare(right)),
-      ),
-    )
-    .digest("hex")
-    .slice(0, 16)
+  const affinityKey =
+    codexThreadId ?
+      `thread:${codexThreadId}`
+    : createHash("sha256")
+        .update(
+          JSON.stringify(
+            Object.entries(headers)
+              .filter(([headerName]) => shouldIncludeHeader(headerName))
+              .sort(([left], [right]) => left.localeCompare(right)),
+          ),
+        )
+        .digest("hex")
+        .slice(0, 16)
 
   return [
     "codex",
     resolveCodexResponsesUrl(baseUrl),
     payload.model,
     authFingerprint,
-    headerFingerprint,
+    affinityKey,
   ]
     .map(encodePoolKeyPart)
     .join("|")
@@ -455,40 +532,128 @@ const forwardCodexResponsesOverWebSocket = (
   requestHeaders: Headers,
   baseUrl: string,
   clientSignal?: AbortSignal,
+  onResponseHeaders?: (headers: Headers) => void,
 ): ResponsesStream => {
+  const continuationSession = getResponsesContinuationSession()
   const websocketRequest = prepareCodexResponsesWebSocketRequest(
     payload,
     requestHeaders,
     baseUrl,
   )
+  // The Codex client uses the interrupt frame with Responses Lite.
+  if (
+    continuationSession
+    && requestHeaders.get(CODEX_RESPONSES_LITE_HEADER) === "true"
+  ) {
+    websocketRequest.interruptSignal = clientSignal
+  }
 
-  return createCodexResponsesWebSocketStream(websocketRequest, clientSignal)
+  return createCodexResponsesWebSocketStream(
+    websocketRequest,
+    clientSignal,
+    onResponseHeaders,
+    continuationSession,
+  )
 }
 
 const createCodexResponsesWebSocketStream = (
   request: CodexResponsesWebSocketRequest,
   clientSignal?: AbortSignal,
+  onResponseHeaders?: (headers: Headers) => void,
+  continuationSession?: string,
 ): ResponsesStream => {
   const transportConfig = getUpstreamTransportConfig()
   return createResponsesSafeStream(
     createClientPreflightStream(
-      createPooledWebSocketStream(request, {
-        createChunk: createCodexResponsesWebSocketStreamChunk,
-        maxBufferedBytes: transportConfig.websocketMaxBufferedBytes,
-        maxBufferedMessages: transportConfig.websocketMaxBufferedMessages,
-        isTerminalChunk: isTerminalResponsesStreamChunk,
-        openErrorMessage: "Failed to create codex responses websocket",
-        openTimeoutMs: transportConfig.websocketOpenTimeoutMs,
-        poolIdleTimeoutMs: transportConfig.websocketPoolIdleTimeoutMs,
-        streamInactivityTimeoutMs: transportConfig.streamInactivityTimeoutMs,
-        streamErrorMessage:
-          "Upstream connection lost, Codex responses websocket stream error",
-        terminalChunkMissingMessage:
-          "Codex responses websocket ended without a terminal response, retry your request.",
-      }),
+      filterCodexResponsesWebSocketMetadata(
+        createContinuableResponsesWebSocketStream(
+          request,
+          {
+            createChunk: createCodexResponsesWebSocketStreamChunk,
+            maxBufferedBytes: transportConfig.websocketMaxBufferedBytes,
+            maxBufferedMessages: transportConfig.websocketMaxBufferedMessages,
+            getTerminalDisposition: getResponsesStreamTerminalDisposition,
+            openErrorMessage: "Failed to create codex responses websocket",
+            openTimeoutMs: transportConfig.websocketOpenTimeoutMs,
+            poolIdleTimeoutMs: transportConfig.websocketPoolIdleTimeoutMs,
+            streamInactivityTimeoutMs:
+              transportConfig.streamInactivityTimeoutMs,
+            streamErrorMessage:
+              "Upstream connection lost, Codex responses websocket stream error",
+            terminalChunkMissingMessage:
+              "Codex responses websocket ended without a terminal response, retry your request.",
+          },
+          {
+            sessionId: continuationSession,
+            clientSignal,
+          },
+        ),
+        onResponseHeaders,
+      ),
       clientSignal,
     ),
   )
+}
+
+const filterCodexResponsesWebSocketMetadata = async function* (
+  source: AsyncIterable<ResponsesStreamChunk>,
+  onResponseHeaders?: (headers: Headers) => void,
+): AsyncGenerator<ResponsesStreamChunk, void, unknown> {
+  const pendingChunks: Array<ResponsesStreamChunk> = []
+  let responseStarted = false
+
+  for await (const chunk of source) {
+    const metadataHeaders = getCodexResponseMetadataHeaders(chunk)
+    if (metadataHeaders !== undefined) {
+      if (!responseStarted) {
+        onResponseHeaders?.(metadataHeaders)
+      }
+      continue
+    }
+
+    if (!responseStarted) {
+      if (chunk.event !== RESPONSE_CREATED_EVENT) {
+        pendingChunks.push(chunk)
+        continue
+      }
+
+      responseStarted = true
+      for (const pendingChunk of pendingChunks) {
+        yield pendingChunk
+      }
+      pendingChunks.length = 0
+    }
+
+    yield chunk
+  }
+
+  for (const pendingChunk of pendingChunks) {
+    yield pendingChunk
+  }
+}
+
+const getCodexResponseMetadataHeaders = (
+  chunk: ResponsesStreamChunk,
+): Headers | undefined => {
+  if (chunk.event !== CODEX_RESPONSE_METADATA_EVENT) return undefined
+
+  const parsed = readResponsesStreamEvent(chunk) as { headers?: unknown } | null
+  const metadataHeaders = parsed?.headers
+  const headers = new Headers()
+  if (typeof metadataHeaders !== "object" || metadataHeaders === null) {
+    return headers
+  }
+
+  for (const [headerName, headerValue] of Object.entries(metadataHeaders)) {
+    if (typeof headerValue === "string") {
+      try {
+        headers.set(headerName, headerValue)
+      } catch {
+        // Ignore malformed metadata headers without exposing the internal event.
+      }
+    }
+  }
+  return headers
 }
 
 const createClientPreflightStream = async function* <T>(
@@ -499,34 +664,20 @@ const createClientPreflightStream = async function* <T>(
   yield* source
 }
 
-const createCodexResponsesWebSocketStreamChunk = (
+export const createCodexResponsesWebSocketStreamChunk = (
   data: string,
-): ServerSentEventChunk => {
-  if (data === "[DONE]") {
-    return { data }
-  }
+): ResponsesStreamChunk =>
+  decodeResponsesWebSocketChunk(data, normalizeCodexWebSocketEvent)
 
-  try {
-    const parsed = JSON.parse(data) as {
-      id?: unknown
-      type?: unknown
-      error?: {
-        message: string
-      }
-      message?: string
-    }
+const normalizeCodexWebSocketEvent = (event: ResponseStreamEvent): boolean => {
+  if (event.type !== "error" || !event.error) return false
 
-    if (parsed.type === "error" && parsed.error) {
-      consola.warn("Codex responses websocket stream error:", parsed.error)
-      parsed.message = parsed.error.message
-    }
+  consola.warn("Codex responses websocket stream error:", event.error)
+  event.message = event.error.message
+  return true
+}
 
-    return {
-      event: typeof parsed.type === "string" ? parsed.type : undefined,
-      data: JSON.stringify(parsed),
-      id: typeof parsed.id === "string" ? parsed.id : undefined,
-    }
-  } catch {
-    return { data }
-  }
+function shouldIncludeHeader(headerName: string): boolean {
+  const header = headerName.toLowerCase()
+  return !header.includes("trace") && !header.startsWith("x-codex-turn")
 }

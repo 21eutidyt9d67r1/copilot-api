@@ -1,16 +1,15 @@
+import consola from "consola"
 import type { Context } from "hono"
 
 import { streamSSE, type SSEMessage } from "hono/streaming"
-import { resolveMappedModel } from "~/lib/config"
 
-import {
-  FORCED_COPILOT_MODEL,
-  FORCED_COPILOT_REASONING_EFFORT,
-  isForcedCopilotModelEnabled,
-} from "~/lib/forced-copilot-model"
+import { guardChatCompletionsStream } from "~/lib/chat-completions-stream"
+import { resolveMappedModel } from "~/lib/config"
+import { recordChatCompletionFirstToken } from "~/lib/first-token"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { findEndpointModel } from "~/lib/models"
 import { writeSSEIfConnected } from "~/lib/sse"
+import { setPluginRequestModel } from "~/lib/request-events"
 import { resolveConfiguredProviderModelAlias } from "~/lib/provider-resolver"
 import {
   createCopilotTokenUsageRecorder,
@@ -21,7 +20,6 @@ import {
 import { generateRequestIdFromPayload, getUUID, isNullish } from "~/lib/utils"
 import { handleProviderChatCompletionsForProvider } from "~/routes/provider/chat-completions/handler"
 import type {
-  ChatCompletionChunk,
   ChatCompletionResponse,
   ChatCompletionsPayload,
 } from "~/lib/types/chat-completions"
@@ -29,13 +27,19 @@ import { createChatCompletions } from "~/services/copilot/create-chat-completion
 
 const logger = createHandlerLogger("chat-completions-handler")
 
+export const chatCompletionsHandlerDependencies = {
+  createChatCompletions,
+}
+
 export async function handleCompletion(c: Context) {
   let payload = await c.req.json<ChatCompletionsPayload>()
+  setPluginRequestModel(payload.model)
   const requestedModel = payload.model
   payload.model = resolveMappedModel(payload.model)
-  if (isForcedCopilotModelEnabled()) {
-    payload.model = FORCED_COPILOT_MODEL
-    payload.reasoning_effort = FORCED_COPILOT_REASONING_EFFORT
+  if (payload.model !== requestedModel) {
+    consola.debug(
+      `Resolved model mapping: ${requestedModel} -> ${payload.model}`,
+    )
   }
 
   const providerModelAlias = await resolveConfiguredProviderModelAlias(
@@ -51,10 +55,8 @@ export async function handleCompletion(c: Context) {
 
   debugJson(logger, "Request payload:", payload)
 
-  const selectedModel =
-    findEndpointModel(payload.model) ?? findEndpointModel(requestedModel)
-  if (!isForcedCopilotModelEnabled())
-    payload.model = selectedModel?.id ?? payload.model
+  const selectedModel = findEndpointModel(payload.model)
+  payload.model = selectedModel?.id ?? payload.model
 
   if (
     isNullish(payload.max_tokens)
@@ -86,11 +88,12 @@ export async function handleCompletion(c: Context) {
     model: payload.model,
   })
 
-  const response = await createChatCompletions(payload, {
-    clientSignal: c.req.raw.signal,
-    requestId,
-    sessionId,
-  })
+  const response =
+    await chatCompletionsHandlerDependencies.createChatCompletions(payload, {
+      clientSignal: c.req.raw.signal,
+      requestId,
+      sessionId,
+    })
 
   if (isNonStreaming(response)) {
     debugJson(logger, "Non-streaming response:", response)
@@ -107,39 +110,29 @@ export async function handleCompletion(c: Context) {
   return streamSSE(c, async (stream) => {
     let usage: UsageTokens = {}
 
-    for await (const chunk of response) {
-      debugJson(logger, "Streaming chunk:", chunk)
-      const parsedChunk = parseChatCompletionChunk(chunk)
-      if (parsedChunk?.usage || parsedChunk?.copilot_usage) {
-        usage = {
-          ...normalizeOpenAIUsage(parsedChunk.usage),
-          total_nano_aiu: normalizeOptionalToken(
-            parsedChunk.copilot_usage?.total_nano_aiu,
-          ),
+    try {
+      for await (const {
+        message: chunk,
+        completion: parsedChunk,
+      } of guardChatCompletionsStream(response)) {
+        debugJson(logger, "Streaming chunk:", chunk)
+        recordChatCompletionFirstToken(parsedChunk)
+        if (parsedChunk?.usage || parsedChunk?.copilot_usage) {
+          usage = {
+            ...normalizeOpenAIUsage(parsedChunk.usage),
+            total_nano_aiu: normalizeOptionalToken(
+              parsedChunk.copilot_usage?.total_nano_aiu,
+            ),
+          }
         }
+        await writeSSEIfConnected(stream, chunk as SSEMessage)
       }
-      await writeSSEIfConnected(stream, chunk as SSEMessage)
+    } finally {
+      recordUsage(usage)
     }
-
-    recordUsage(usage)
   })
 }
 
 const isNonStreaming = (
   response: Awaited<ReturnType<typeof createChatCompletions>>,
 ): response is ChatCompletionResponse => Object.hasOwn(response, "choices")
-
-const parseChatCompletionChunk = (
-  chunk: unknown,
-): ChatCompletionChunk | null => {
-  const data = (chunk as { data?: string }).data
-  if (!data || data === "[DONE]") {
-    return null
-  }
-
-  try {
-    return JSON.parse(data) as ChatCompletionChunk
-  } catch {
-    return null
-  }
-}

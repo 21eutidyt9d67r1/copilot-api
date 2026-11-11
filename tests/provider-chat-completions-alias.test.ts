@@ -1,25 +1,37 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test"
 import { Hono } from "hono"
 
 import type { ResolvedProviderConfig } from "~/lib/config"
+import { installModelsDevCatalog } from "~/lib/models-dev-cache"
+import { requestContext, type RequestTiming } from "~/lib/request-context"
+import { requestEventsMiddleware } from "~/lib/request-events"
+import { traceIdMiddleware } from "~/lib/trace"
+import type { UsageTokens } from "~/lib/token-usage"
+
+import { modelsDevCatalogFixture } from "./fixtures/models-dev-catalog"
 
 const actualConfigModule = await import("~/lib/config")
 const actualTokenUsageModule = await import("~/lib/token-usage")
 
 let providerConfig: ResolvedProviderConfig | null = null
 let modelMappings: Record<string, string> = {}
+let requestTiming: RequestTiming | undefined
 
 const noopTokenUsageRecorder = () => {}
+let restoreTokenUsageRecorder = () => {}
 
 await mock.module("~/lib/config", () => ({
   ...actualConfigModule,
   getProviderConfig: () => providerConfig,
   resolveMappedModel: (model: string) => modelMappings[model] ?? model,
-}))
-
-await mock.module("~/lib/token-usage", () => ({
-  ...actualTokenUsageModule,
-  createProviderTokenUsageRecorder: () => noopTokenUsageRecorder,
 }))
 
 const { completionRoutes } = await import("~/routes/chat-completions/route")
@@ -62,11 +74,22 @@ const fetchMock = mock((_url: string | URL | Request, _init?: RequestInit) =>
 
 const createApp = () => {
   const app = new Hono()
+  app.use(traceIdMiddleware)
+  app.use(requestEventsMiddleware(undefined, 4141))
+  app.use(async (_c, next) => {
+    requestTiming = requestContext.getStore()?.requestTiming
+    await next()
+  })
   app.route("/v1/chat/completions", completionRoutes)
   return app
 }
 
 beforeEach(() => {
+  const recorder = spyOn(
+    actualTokenUsageModule,
+    "createProviderTokenUsageRecorder",
+  ).mockImplementation(() => noopTokenUsageRecorder)
+  restoreTokenUsageRecorder = () => recorder.mockRestore()
   providerConfig = {
     apiKey: "provider-key",
     authType: "authorization",
@@ -87,17 +110,164 @@ beforeEach(() => {
   }
 
   modelMappings = {}
+  requestTiming = undefined
   fetchMock.mockClear()
   ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
     fetchMock as unknown as typeof fetch
 })
 
 afterEach(() => {
+  restoreTokenUsageRecorder()
   ;(globalThis as unknown as { fetch: typeof fetch }).fetch = originalFetch
   providerConfig = null
 })
 
 describe("provider/model aliases on top-level chat completions route", () => {
+  test.each([true, false])(
+    "tracks provider stream completion with DONE=%s",
+    async (complete) => {
+      const usage = { completion_tokens: 2, prompt_tokens: 8, total_tokens: 10 }
+      const recordUsage = mock((_usage: UsageTokens) => {})
+      spyOn(
+        actualTokenUsageModule,
+        "createProviderTokenUsageRecorder",
+      ).mockReturnValueOnce(recordUsage)
+      fetchMock.mockResolvedValueOnce(
+        new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "partial" } }], usage })}\n\n${complete ? "data: [DONE]\n\n" : ""}`,
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      )
+      const response = await createApp().request("/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "dash/qwen-plus",
+          stream: true,
+          messages: [{ role: "user", content: "hello" }],
+        }),
+      })
+      const body = await response.text()
+      expect(body).toContain("partial")
+      expect(body.includes("event: error")).toBe(!complete)
+      expect(requestTiming?.outcome).toBe(complete ? "completed" : "error")
+      expect(recordUsage).toHaveBeenCalledTimes(1)
+      expect(recordUsage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input_tokens: 8,
+          output_tokens: 2,
+          total_tokens: 10,
+        }),
+      )
+    },
+  )
+
+  test("reports provider stream read failures and retains received usage", async () => {
+    const recordUsage = mock((_usage: UsageTokens) => {})
+    spyOn(
+      actualTokenUsageModule,
+      "createProviderTokenUsageRecorder",
+    ).mockReturnValueOnce(recordUsage)
+    let sent = false
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent) {
+              controller.error(new Error("provider connection reset"))
+              return
+            }
+            sent = true
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}\n\n',
+              ),
+            )
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+    )
+    const response = await createApp().request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "dash/qwen-plus",
+        stream: true,
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    })
+    const body = await response.text()
+    expect(body).toContain("event: error")
+    expect(body).toContain("upstream_stream_error")
+    expect(requestTiming?.outcome).toBe("error")
+    expect(recordUsage).toHaveBeenCalledTimes(1)
+    expect(recordUsage).toHaveBeenCalledWith(
+      expect.objectContaining({ input_tokens: 8, output_tokens: 2 }),
+    )
+  })
+
+  test("marks JSON-only provider errors as failed requests", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        'data: {"error":{"message":"rate limited"}}\n\ndata: [DONE]\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+    )
+    const response = await createApp().request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "dash/qwen-plus",
+        stream: true,
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    })
+    const body = await response.text()
+    expect(body).toContain("event: error")
+    expect(body).toContain("rate limited")
+    expect(body).not.toContain("incomplete_stream")
+    expect(requestTiming?.outcome).toBe("error")
+  })
+
+  test("forwards a selected models.dev model to its own API URL", async () => {
+    installModelsDevCatalog({
+      ...modelsDevCatalogFixture,
+      example: {
+        npm: "@ai-sdk/openai-compatible",
+        api: "https://api.example.com/v1",
+        models: {
+          "qwen-plus": {
+            id: "qwen-plus",
+            provider: {
+              api: "https://model.example.com/api/v4",
+              npm: "@ai-sdk/openai-compatible",
+            },
+          },
+        },
+      },
+    })
+    providerConfig = {
+      ...providerConfig!,
+      baseUrl: "https://api.example.com/v1",
+      modelsDevProviderId: "example",
+    }
+
+    const response = await createApp().request("/v1/chat/completions", {
+      body: JSON.stringify({
+        messages: [{ content: "hello", role: "user" }],
+        model: "dash/qwen-plus",
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://model.example.com/api/v4/chat/completions",
+    )
+  })
+
   test("routes mapped models to provider chat completions before rate limiting", async () => {
     modelMappings = {
       "gpt-provider": "dash/qwen-plus",

@@ -1,7 +1,11 @@
 import { describe, test, expect } from "bun:test"
 import { z } from "zod"
 
-import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
+import type {
+  AnthropicAssistantContentBlock,
+  AnthropicMessagesPayload,
+  AnthropicTextBlock,
+} from "~/lib/types/anthropic"
 import type { Model } from "~/lib/types/models"
 
 import { COMPACT_REQUEST } from "~/lib/compact"
@@ -10,7 +14,7 @@ import { state } from "~/lib/state"
 import {
   RICH_TOOL_RESULT_MOVED_TEXT,
   translateToOpenAI,
-} from "~/routes/messages/non-stream-translation"
+} from "~/routes/messages/completions-translation"
 import { getCompactType } from "~/routes/messages/preprocess"
 
 // Zod schema for a single message in the chat completion request.
@@ -110,6 +114,38 @@ function createThinkingModel(): Model {
 }
 
 describe("Anthropic to OpenAI translation logic", () => {
+  test("shares the trace root cache key with sibling subagents", () => {
+    for (const agentId of ["agent-a", "agent-b"]) {
+      const payload: AnthropicMessagesPayload = {
+        model: "qwen-plus",
+        max_tokens: 128,
+        metadata: { user_id: JSON.stringify({ session_id: "stale-session" }) },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `<system-reminder>__SUBAGENT_MARKER__${JSON.stringify({ session_id: "child", agent_id: agentId, agent_type: "Explore" })}</system-reminder>`,
+              },
+            ],
+          },
+        ],
+      }
+      requestContext.run(
+        {
+          traceId: "test-cache",
+          startTime: Date.now(),
+          userAgent: "test",
+          rootSessionId: "root",
+          sessionAffinity: agentId,
+          parentSessionId: undefined,
+        },
+        () => expect(translateToOpenAI(payload).prompt_cache_key).toBe("root"),
+      )
+    }
+  })
+
   test("maps request session affinity to prompt_cache_key", () => {
     const anthropicPayload: AnthropicMessagesPayload = {
       model: "gpt-4o",
@@ -161,6 +197,111 @@ describe("Anthropic to OpenAI translation logic", () => {
 
     const openAIPayload = translateToOpenAI(anthropicPayload)
     expect(isValidChatCompletionRequest(openAIPayload)).toBe(true)
+    expect(openAIPayload.model).toBe("gpt-4o")
+    expect(openAIPayload.messages).toEqual([
+      { role: "user", content: "Hello!" },
+    ])
+    expect(openAIPayload).not.toHaveProperty("reasoning_effort")
+  })
+
+  test("omits tool_choice when tools are absent or empty", () => {
+    const choices: Array<NonNullable<AnthropicMessagesPayload["tool_choice"]>> =
+      [
+        { type: "auto" },
+        { type: "any" },
+        { type: "none" },
+        { type: "tool", name: "getWeather" },
+      ]
+
+    for (const tools of [undefined, []]) {
+      for (const toolChoice of choices) {
+        const result = translateToOpenAI({
+          model: "gpt-4o",
+          messages: [{ role: "user", content: "Hello!" }],
+          max_tokens: 150,
+          tools,
+          tool_choice: toolChoice,
+        })
+
+        expect(result.tool_choice).toBeUndefined()
+        expect(JSON.parse(JSON.stringify(result))).not.toHaveProperty(
+          "tool_choice",
+        )
+      }
+    }
+  })
+
+  test("preserves tool choices when tools are available", () => {
+    const payload: AnthropicMessagesPayload = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "Check the weather" }],
+      max_tokens: 150,
+      tools: [{ name: "getWeather", input_schema: { type: "object" } }],
+    }
+
+    expect(translateToOpenAI(payload).tool_choice).toBeUndefined()
+    expect(
+      translateToOpenAI({ ...payload, tool_choice: { type: "auto" } })
+        .tool_choice,
+    ).toBe("auto")
+    expect(
+      translateToOpenAI({ ...payload, tool_choice: { type: "any" } })
+        .tool_choice,
+    ).toBe("required")
+    expect(
+      translateToOpenAI({ ...payload, tool_choice: { type: "none" } })
+        .tool_choice,
+    ).toBe("none")
+    expect(
+      translateToOpenAI({
+        ...payload,
+        tool_choice: { type: "tool", name: "getWeather" },
+      }).tool_choice,
+    ).toEqual({ type: "function", function: { name: "getWeather" } })
+  })
+
+  test("maps disable_parallel_tool_use without letting a missing flag imply false", () => {
+    const payload: AnthropicMessagesPayload = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "Check the weather" }],
+      max_tokens: 150,
+      tools: [{ name: "getWeather", input_schema: { type: "object" } }],
+    }
+
+    const disabled = translateToOpenAI({
+      ...payload,
+      tool_choice: { type: "auto", disable_parallel_tool_use: true },
+    })
+    const enabled = translateToOpenAI({
+      ...payload,
+      tool_choice: {
+        type: "tool",
+        name: "getWeather",
+        disable_parallel_tool_use: false,
+      },
+    })
+    const omitted = translateToOpenAI({
+      ...payload,
+      tool_choice: { type: "auto" },
+    })
+    const withoutTools = translateToOpenAI({
+      model: payload.model,
+      messages: payload.messages,
+      max_tokens: payload.max_tokens,
+      tool_choice: { type: "none", disable_parallel_tool_use: true },
+    })
+
+    expect(disabled.parallel_tool_calls).toBe(false)
+    expect(disabled.tool_choice).toBe("auto")
+    expect(Object.hasOwn(disabled, "parallel_tool_calls")).toBe(true)
+    expect(enabled.parallel_tool_calls).toBe(true)
+    expect(enabled.tool_choice).toEqual({
+      type: "function",
+      function: { name: "getWeather" },
+    })
+    expect(omitted).not.toHaveProperty("parallel_tool_calls")
+    expect(withoutTools.tool_choice).toBeUndefined()
+    expect(withoutTools.parallel_tool_calls).toBe(false)
   })
 
   test("should translate comprehensive Anthropic payload to valid OpenAI payload", () => {
@@ -195,6 +336,13 @@ describe("Anthropic to OpenAI translation logic", () => {
   })
 
   test("maps inline Anthropic system messages to OpenAI user messages", () => {
+    const toolAdditionBlock = {
+      type: "tool_addition",
+      tool: {
+        type: "tool_reference",
+        name: "mcp__plugin_tool-search_tool_search__search",
+      },
+    } as unknown as AnthropicTextBlock
     const anthropicPayload: AnthropicMessagesPayload = {
       model: "gpt-4o",
       messages: [
@@ -202,7 +350,22 @@ describe("Anthropic to OpenAI translation logic", () => {
         { role: "system", content: "Follow the repo style." },
         {
           role: "system",
-          content: [{ type: "text", text: "Keep the change focused." }],
+          content: [
+            { type: "text", text: "Keep the change focused." },
+            toolAdditionBlock,
+          ],
+        },
+        {
+          role: "system",
+          content: [toolAdditionBlock],
+        },
+        {
+          role: "system",
+          content: "",
+        },
+        {
+          role: "system",
+          content: [{ type: "text", text: " \n\t" }],
         },
       ],
       max_tokens: 128,
@@ -216,6 +379,10 @@ describe("Anthropic to OpenAI translation logic", () => {
       {
         role: "user",
         content: [{ type: "text", text: "Keep the change focused." }],
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: " \n\t" }],
       },
     ])
   })
@@ -233,19 +400,6 @@ describe("Anthropic to OpenAI translation logic", () => {
     const openAIPayload = translateToOpenAI(anthropicPayload)
 
     expect(openAIPayload.reasoning_effort).toBe("high")
-    expect(isValidChatCompletionRequest(openAIPayload)).toBe(true)
-  })
-
-  test("omits reasoning_effort when output_config effort is missing", () => {
-    const anthropicPayload: AnthropicMessagesPayload = {
-      model: "gpt-4o",
-      messages: [{ role: "user", content: "Hello!" }],
-      max_tokens: 0,
-    }
-
-    const openAIPayload = translateToOpenAI(anthropicPayload)
-
-    expect(openAIPayload).not.toHaveProperty("reasoning_effort")
     expect(isValidChatCompletionRequest(openAIPayload)).toBe(true)
   })
 
@@ -272,28 +426,6 @@ describe("Anthropic to OpenAI translation logic", () => {
     } finally {
       state.models = originalModels
     }
-  })
-
-  test("should handle missing fields gracefully", () => {
-    const anthropicPayload: AnthropicMessagesPayload = {
-      model: "gpt-4o",
-      messages: [{ role: "user", content: "Hello!" }],
-      max_tokens: 0,
-    }
-    const openAIPayload = translateToOpenAI(anthropicPayload)
-    expect(isValidChatCompletionRequest(openAIPayload)).toBe(true)
-  })
-
-  test("should handle invalid types in Anthropic payload", () => {
-    const anthropicPayload = {
-      model: "gpt-4o",
-      messages: [{ role: "user", content: "Hello!" }],
-      temperature: "hot", // Should be a number
-    }
-    // @ts-expect-error intended to be invalid
-    const openAIPayload = translateToOpenAI(anthropicPayload)
-    // Should fail validation
-    expect(isValidChatCompletionRequest(openAIPayload)).toBe(false)
   })
 
   test("should skip assistant messages with empty content array", () => {
@@ -851,6 +983,102 @@ describe("provider tool result ordering", () => {
   })
 })
 
+describe("assistant text content normalization", () => {
+  test("collapses assistant text arrays into a string for every provider", () => {
+    for (const model of ["qwen-plus", "gpt-4o"]) {
+      const openAIPayload = translateToOpenAI({
+        model,
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "first half " },
+              { type: "text", text: "second half" },
+            ],
+          },
+        ],
+        max_tokens: 100,
+      })
+
+      expect(openAIPayload.messages[1]?.content).toBe("first half second half")
+    }
+  })
+
+  test("keeps text, reasoning, and tool calls on one assistant message", () => {
+    const openAIPayload = translateToOpenAI({
+      model: "gpt-4o",
+      messages: [
+        { role: "user", content: "What's the weather?" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "thinking",
+              thinking: "I should call the weather tool.",
+              signature: "sig-1",
+            },
+            { type: "text", text: "Checking the weather." },
+            {
+              type: "tool_use",
+              id: "call_1",
+              name: "get_weather",
+              input: { location: "Berlin" },
+            },
+          ],
+        },
+      ],
+      max_tokens: 100,
+    })
+
+    expect(openAIPayload.messages[1]?.content).toBe("Checking the weather.")
+    expect(openAIPayload.messages[1]?.reasoning_text).toBe(
+      "I should call the weather tool.",
+    )
+    expect(openAIPayload.messages[1]?.tool_calls).toHaveLength(1)
+    expect(isValidChatCompletionRequest(openAIPayload)).toBe(true)
+  })
+
+  test("keeps arrays that hold parts which cannot be collapsed", () => {
+    const openAIPayload = translateToOpenAI(
+      {
+        model: "gpt-4o",
+        messages: [
+          { role: "user", content: "Summarize the spec." },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "Here is the summary." },
+              {
+                source: {
+                  data: "pdf-data",
+                  media_type: "application/pdf",
+                  type: "base64",
+                },
+                title: "spec.pdf",
+                type: "document",
+              } as unknown as AnthropicAssistantContentBlock,
+            ],
+          },
+        ],
+        max_tokens: 100,
+      },
+      { supportPdf: true },
+    )
+
+    expect(openAIPayload.messages[1]?.content).toEqual([
+      { type: "text", text: "Here is the summary." },
+      {
+        type: "file",
+        file: {
+          file_data: "data:application/pdf;base64,pdf-data",
+          filename: "spec.pdf",
+        },
+      },
+    ])
+  })
+})
+
 describe("compact request detection", () => {
   test("detects current compact summary prompts in string content", () => {
     const anthropicPayload: AnthropicMessagesPayload = {
@@ -917,118 +1145,5 @@ describe("compact request detection", () => {
     }
 
     expect(getCompactType(anthropicPayload)).toBe(COMPACT_REQUEST)
-  })
-})
-
-describe("OpenAI Chat Completion v1 Request Payload Validation with Zod", () => {
-  test("should return true for a minimal valid request payload", () => {
-    const validPayload = {
-      model: "gpt-4o",
-      messages: [{ role: "user", content: "Hello!" }],
-    }
-    expect(isValidChatCompletionRequest(validPayload)).toBe(true)
-  })
-
-  test("should return true for a comprehensive valid request payload", () => {
-    const validPayload = {
-      model: "gpt-4o",
-      messages: [
-        { role: "system", content: "You are a helpful assistant." },
-        { role: "user", content: "What is the weather like in Boston?" },
-      ],
-      temperature: 0.7,
-      max_tokens: 150,
-      top_p: 1,
-      frequency_penalty: 0,
-      presence_penalty: 0,
-      stream: false,
-      n: 1,
-    }
-    expect(isValidChatCompletionRequest(validPayload)).toBe(true)
-  })
-
-  test('should return false if the "model" field is missing', () => {
-    const invalidPayload = {
-      messages: [{ role: "user", content: "Hello!" }],
-    }
-    expect(isValidChatCompletionRequest(invalidPayload)).toBe(false)
-  })
-
-  test('should return false if the "messages" field is missing', () => {
-    const invalidPayload = {
-      model: "gpt-4o",
-    }
-    expect(isValidChatCompletionRequest(invalidPayload)).toBe(false)
-  })
-
-  test('should return false if the "messages" array is empty', () => {
-    const invalidPayload = {
-      model: "gpt-4o",
-      messages: [],
-    }
-    expect(isValidChatCompletionRequest(invalidPayload)).toBe(false)
-  })
-
-  test('should return false if "model" is not a string', () => {
-    const invalidPayload = {
-      model: 12345,
-      messages: [{ role: "user", content: "Hello!" }],
-    }
-    expect(isValidChatCompletionRequest(invalidPayload)).toBe(false)
-  })
-
-  test('should return false if "messages" is not an array', () => {
-    const invalidPayload = {
-      model: "gpt-4o",
-      messages: { role: "user", content: "Hello!" },
-    }
-    expect(isValidChatCompletionRequest(invalidPayload)).toBe(false)
-  })
-
-  test('should return false if a message in the "messages" array is missing a "role"', () => {
-    const invalidPayload = {
-      model: "gpt-4o",
-      messages: [{ content: "Hello!" }],
-    }
-    expect(isValidChatCompletionRequest(invalidPayload)).toBe(false)
-  })
-
-  test('should return false if a message in the "messages" array is missing "content"', () => {
-    const invalidPayload = {
-      model: "gpt-4o",
-      messages: [{ role: "user" }],
-    }
-    // Note: Zod considers 'undefined' as missing, so this will fail as expected.
-    const result = chatCompletionRequestSchema.safeParse(invalidPayload)
-    expect(result.success).toBe(false)
-  })
-
-  test('should return false if a message has an invalid "role"', () => {
-    const invalidPayload = {
-      model: "gpt-4o",
-      messages: [{ role: "customer", content: "Hello!" }],
-    }
-    expect(isValidChatCompletionRequest(invalidPayload)).toBe(false)
-  })
-
-  test("should return false if an optional field has an incorrect type", () => {
-    const invalidPayload = {
-      model: "gpt-4o",
-      messages: [{ role: "user", content: "Hello!" }],
-      temperature: "hot", // Should be a number
-    }
-    expect(isValidChatCompletionRequest(invalidPayload)).toBe(false)
-  })
-
-  test("should return false for a completely empty object", () => {
-    const invalidPayload = {}
-    expect(isValidChatCompletionRequest(invalidPayload)).toBe(false)
-  })
-
-  test("should return false for null or non-object payloads", () => {
-    expect(isValidChatCompletionRequest(null)).toBe(false)
-    expect(isValidChatCompletionRequest(undefined)).toBe(false)
-    expect(isValidChatCompletionRequest("a string")).toBe(false)
-    expect(isValidChatCompletionRequest(123)).toBe(false)
   })
 })

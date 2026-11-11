@@ -1,10 +1,8 @@
 import type { Hono } from "hono"
-import type { ResponsesPayload } from "~/services/copilot/create-responses"
+import type { ResponsesPayload } from "~/lib/types/responses"
 
-import {
-  closeResponsesWebSocketBinding,
-  limitResponsesWebSocketPayload,
-} from "~/services/copilot/create-responses"
+import { registerProcessCleanup } from "~/lib/process-cleanup"
+import { limitResponsesWebSocketPayload } from "~/services/copilot/responses-payload-limit"
 
 export interface ResponsesWebSocketData {
   activeRequest?: AbortController
@@ -43,7 +41,16 @@ interface PreparedResponsesWebSocketRequest {
 const RESPONSES_PAYLOAD_WORKER_THRESHOLD_BYTES = 1024 * 1024
 const MAX_CONCURRENT_RESPONSES_PAYLOAD_WORKERS = 4
 const payloadWorkerWaiters: Array<() => void> = []
+const idlePayloadWorkers: Array<Worker> = []
 let activePayloadWorkers = 0
+
+export const closeResponsesPayloadWorkers = (): void => {
+  for (const worker of idlePayloadWorkers.splice(0)) {
+    worker.terminate()
+  }
+}
+
+registerProcessCleanup(closeResponsesPayloadWorkers)
 
 export const handleResponsesWebSocketMessage = async (
   app: Hono,
@@ -165,16 +172,19 @@ const prepareLargeResponsesWebSocketRequest = async (
     import.meta.url.endsWith(".ts") ?
       new URL("./responses-payload-worker.ts", import.meta.url)
     : new URL("./responses-payload-worker.js", import.meta.url)
-  const worker = new Worker(workerUrl)
-
+  let worker: Worker | undefined
+  let reusable = false
+  let onAbort: (() => void) | undefined
   try {
+    const activeWorker = idlePayloadWorkers.pop() ?? new Worker(workerUrl)
+    worker = activeWorker
+    activeWorker.ref()
     return await new Promise<PreparedResponsesWebSocketRequest>(
       (resolve, reject) => {
-        const onAbort = () => {
+        onAbort = () => {
           reject(new Error("Responses payload preparation aborted"))
         }
-        worker.onmessage = (event: MessageEvent<unknown>) => {
-          signal?.removeEventListener("abort", onAbort)
+        activeWorker.onmessage = (event: MessageEvent<unknown>) => {
           const result = event.data as {
             body?: unknown
             error?: unknown
@@ -192,6 +202,7 @@ const prepareLargeResponsesWebSocketRequest = async (
             reject(new Error("Payload worker returned an invalid event type"))
             return
           }
+          reusable = true
           resolve({
             ...(typeof result.body === "string" ? { body: result.body } : {}),
             ...(typeof result.estimatedPromptTokens === "number" ?
@@ -200,8 +211,7 @@ const prepareLargeResponsesWebSocketRequest = async (
             type: result.type,
           })
         }
-        worker.onerror = (event) => {
-          signal?.removeEventListener("abort", onAbort)
+        activeWorker.onerror = (event) => {
           reject(new Error(`Payload worker failed: ${event.message}`))
         }
         signal?.addEventListener("abort", onAbort, { once: true })
@@ -209,11 +219,23 @@ const prepareLargeResponsesWebSocketRequest = async (
           onAbort()
           return
         }
-        worker.postMessage(text)
+        activeWorker.postMessage(text)
       },
     )
   } finally {
-    worker.terminate()
+    if (onAbort) {
+      signal?.removeEventListener("abort", onAbort)
+    }
+    if (worker) {
+      worker.onmessage = null
+      worker.onerror = null
+      if (reusable && !signal?.aborted) {
+        worker.unref()
+        idlePayloadWorkers.push(worker)
+      } else {
+        worker.terminate()
+      }
+    }
     releaseWorkerSlot()
   }
 }
@@ -284,9 +306,6 @@ export const startResponsesWebSocketKeepAlive = (
 export const closeResponsesWebSocket = (socket: ResponsesWebSocket): void => {
   socket.data.activeRequest?.abort()
   socket.data.activeRequest = undefined
-  if (socket.data.connectionId) {
-    closeResponsesWebSocketBinding(socket.data.connectionId)
-  }
 }
 
 export const getResponsesStreamErrorMessage = (data: string): string | null => {

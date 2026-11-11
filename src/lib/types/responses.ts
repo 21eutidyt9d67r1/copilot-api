@@ -8,12 +8,15 @@ export interface ResponsesPayload {
   model: string
   instructions?: string | null
   input?: string | Array<ResponseInputItem>
+  previous_response_id?: string | null
+  text?: ResponsesTextConfig | null
   tools?: Array<Tool> | null
   tool_choice?: ToolChoiceOptions | ToolChoiceFunction | ToolChoiceCustom
   temperature?: number | null
   top_p?: number | null
   max_output_tokens?: number | null
   metadata?: Metadata | null
+  client_metadata?: Record<string, string> | null
   stream?: boolean | null
   safety_identifier?: string | null
   prompt_cache_key?: string | null
@@ -24,6 +27,26 @@ export interface ResponsesPayload {
   context_management?: Array<ResponseContextManagementItem> | null
   include?: Array<ResponseIncludable>
   service_tier?: string | null // NOTE: Unsupported by GitHub Copilot
+  [key: string]: unknown
+}
+
+export interface ResponsesTextConfig {
+  format?: ResponsesTextFormat | null
+  verbosity?: "low" | "medium" | "high" | null
+  [key: string]: unknown
+}
+
+export type ResponsesTextFormat =
+  | { type: "text" }
+  | { type: "json_object" }
+  | ResponsesTextFormatJSONSchema
+
+export interface ResponsesTextFormatJSONSchema {
+  type: "json_schema"
+  name: string
+  description?: string | null
+  schema: { [key: string]: unknown }
+  strict?: boolean | null
   [key: string]: unknown
 }
 
@@ -87,6 +110,7 @@ export type ResponseIncludable =
   | "message.input_image.image_url"
   | "computer_call_output.output.image_url"
   | "reasoning.encrypted_content"
+  | "output.encrypted_content"
   | "code_interpreter_call.outputs"
   | "message.output_text.logprobs"
 
@@ -403,6 +427,7 @@ export interface ResponseUsage {
   output_tokens_details?: {
     reasoning_tokens: number
   }
+  cost?: number
 }
 
 export type ResponseStreamEvent =
@@ -466,6 +491,7 @@ export interface ResponseErrorEvent {
   type: "error"
   error?: {
     type?: string | null
+    param?: string | null
     code: string | null
     message: string
   }

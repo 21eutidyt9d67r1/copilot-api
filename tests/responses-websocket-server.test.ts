@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 
 import {
   closeResponsesWebSocket,
+  closeResponsesPayloadWorkers,
   getResponsesStreamErrorMessage,
   handleResponsesWebSocketMessage,
   parseResponsesWebSocketPayload,
@@ -9,6 +10,8 @@ import {
   readSseData,
   startResponsesWebSocketKeepAlive,
 } from "~/responses-websocket-server"
+
+afterEach(closeResponsesPayloadWorkers)
 
 describe("Responses WebSocket server", () => {
   test("accepts response.create payloads", () => {
@@ -32,6 +35,20 @@ describe("Responses WebSocket server", () => {
       ),
     ).toEqual({ type: "response.cancel" })
   })
+
+  test.each([0, 1024 * 1024])(
+    "prepares cancellation with %i padding without starting a request",
+    async (padding) => {
+      const request = await prepareResponsesWebSocketRequest(
+        JSON.stringify({
+          type: "response.cancel",
+          padding: "x".repeat(padding),
+        }),
+      )
+      expect(request.type).toBe("response.cancel")
+      expect(request.body).toBeUndefined()
+    },
+  )
 
   test("extracts data from chunked SSE events", async () => {
     const encoder = new TextEncoder()
@@ -180,6 +197,97 @@ describe("Responses WebSocket server", () => {
     expect(prepared.estimatedPromptTokens).toBeGreaterThan(0)
     const body = JSON.parse(prepared.body ?? "{}") as Record<string, unknown>
     expect(body.stream).toBe(true)
+  })
+
+  test("reuses payload workers across requests and input errors", async () => {
+    const OriginalWorker = globalThis.Worker
+    let created = 0
+    globalThis.Worker = new Proxy(OriginalWorker, {
+      construct(target, args: ConstructorParameters<typeof OriginalWorker>) {
+        created += 1
+        return new target(...args)
+      },
+    })
+    try {
+      const input = "payload data ".repeat(90000)
+      await prepareResponsesWebSocketRequest(
+        JSON.stringify({ type: "response.create", model: "first", input }),
+      )
+      const error = await prepareResponsesWebSocketRequest(
+        `{${" ".repeat(1024 * 1024)}`,
+      ).catch((error: unknown) => error)
+      expect(error).toBeInstanceOf(Error)
+      const prepared = await prepareResponsesWebSocketRequest(
+        JSON.stringify({ type: "response.create", model: "second", input }),
+      )
+
+      const body = JSON.parse(prepared.body ?? "{}") as Record<string, unknown>
+      expect(body.model).toBe("second")
+      expect(created).toBe(2)
+    } finally {
+      globalThis.Worker = OriginalWorker
+    }
+  })
+
+  test("bounds reused workers and releases cancelled queue entries", async () => {
+    const OriginalWorker = globalThis.Worker
+    let created = 0
+    globalThis.Worker = new Proxy(OriginalWorker, {
+      construct(target, args: ConstructorParameters<typeof OriginalWorker>) {
+        created += 1
+        return new target(...args)
+      },
+    })
+    try {
+      const payload = JSON.stringify({
+        type: "response.create",
+        model: "gpt-5.6-sol",
+        input: "payload data ".repeat(90000),
+      })
+      const active = Array.from({ length: 4 }, () =>
+        prepareResponsesWebSocketRequest(payload),
+      )
+      const controller = new AbortController()
+      const queued = prepareResponsesWebSocketRequest(
+        payload,
+        controller.signal,
+      )
+      controller.abort()
+      const error = await queued.catch((error: unknown) => error)
+      expect(error).toEqual(new Error("Responses payload preparation aborted"))
+      await Promise.all(active)
+      await prepareResponsesWebSocketRequest(payload)
+
+      expect(created).toBe(4)
+    } finally {
+      globalThis.Worker = OriginalWorker
+    }
+  })
+
+  test("releases worker slots when worker construction fails", async () => {
+    const OriginalWorker = globalThis.Worker
+    globalThis.Worker = new Proxy(OriginalWorker, {
+      construct() {
+        throw new Error("Worker construction failed")
+      },
+    })
+    const payload = JSON.stringify({
+      type: "response.create",
+      model: "gpt-5.6-sol",
+      input: "payload data ".repeat(90000),
+    })
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        const error = await prepareResponsesWebSocketRequest(payload).catch(
+          (error: unknown) => error,
+        )
+        expect(error).toEqual(new Error("Worker construction failed"))
+      }
+    } finally {
+      globalThis.Worker = OriginalWorker
+    }
+    const prepared = await prepareResponsesWebSocketRequest(payload)
+    expect(prepared.type).toBe("response.create")
   })
 
   test("proactively compacts token-dense historical tool output", async () => {

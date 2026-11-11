@@ -7,7 +7,6 @@ const ENTERPRISE_PREFIX = process.env.COPILOT_API_ENTERPRISE_URL ? "ent_" : ""
 
 const DEFAULT_DIR = path.join(os.homedir(), ".local", "share", "copilot-api")
 const APP_DIR = process.env.COPILOT_API_HOME || DEFAULT_DIR
-const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex")
 
 const GITHUB_TOKEN_PATH = path.join(
   APP_DIR,
@@ -15,17 +14,22 @@ const GITHUB_TOKEN_PATH = path.join(
   ENTERPRISE_PREFIX + "github_token",
 )
 const CODEX_CREDENTIAL_PATH = path.join(APP_DIR, "codex_credentials.json")
-const CODEX_CLI_CREDENTIAL_PATH = path.join(CODEX_HOME, "auth.json")
+const XAI_CREDENTIAL_PATH = path.join(APP_DIR, "xai_credentials.json")
 const CONFIG_PATH = path.join(APP_DIR, "config.json")
-const WARNING_LOG_PATH = path.join(APP_DIR, "gateway-warn-error.log")
+const WARNING_LOG_PATH = path.join(APP_DIR, "logs", "warnings.log")
+const CODEX_CLI_CREDENTIAL_PATH = path.join(
+  process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+  "auth.json",
+)
 
 export const PATHS = {
   APP_DIR,
   GITHUB_TOKEN_PATH,
   CODEX_CREDENTIAL_PATH,
-  CODEX_CLI_CREDENTIAL_PATH,
+  XAI_CREDENTIAL_PATH,
   CONFIG_PATH,
   WARNING_LOG_PATH,
+  CODEX_CLI_CREDENTIAL_PATH,
 }
 
 export async function ensurePaths(): Promise<void> {

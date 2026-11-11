@@ -1,22 +1,21 @@
 #!/usr/bin/env node
 
 import { defineCommand } from "citty"
-import clipboard from "clipboardy"
 import consola from "consola"
-import { serve, type ServerHandler } from "srvx"
-import invariant from "tiny-invariant"
+import { serve } from "srvx"
 
 import { runProviderSetup } from "./auth"
+import { isGitHubCopilotEnabled } from "./lib/github-copilot-provider"
 import { listEnabledProviders, mergeConfigWithDefaults } from "./lib/config"
+import { setupCopilotRuntime } from "~/lib/copilot-runtime"
 import {
   GITHUB_TOKEN_ENV,
   readGitHubToken,
   readGitHubTokenFromEnv,
 } from "./lib/credential-store"
-import { createWarningFileReporter } from "./lib/file-logging"
-import { getLatestModelForFamily } from "./lib/models"
+import { startModelsDevCache } from "./lib/models-dev-cache"
 import { initOpencodeVersion } from "./lib/opencode"
-import { ensurePaths } from "./lib/paths"
+import { ensurePaths, PATHS } from "./lib/paths"
 import { initProxyFromEnv } from "./lib/proxy"
 import {
   getConfiguredApiKeys,
@@ -27,33 +26,25 @@ import {
   formatServerUrl,
   resolveServerBinding,
 } from "./lib/server-host"
-import { generateEnvScript } from "./lib/shell"
 import { state } from "./lib/state"
-import { logUser, setupCopilotToken } from "./lib/token"
-import { cacheModels } from "./services/copilot/models-cache"
+import { loadGatewayPlugins } from "./lib/gateway-plugins"
+import { registerProcessCleanup } from "./lib/process-cleanup"
+import { createWarningFileReporter } from "./lib/file-logging"
 import {
   closeResponsesWebSocket,
   handleResponsesWebSocketMessage,
-  type ResponsesWebSocket,
+  type ResponsesWebSocketData,
 } from "./responses-websocket-server"
-import {
-  cacheMacMachineId,
-  cacheVSCodeVersion,
-  cacheVsCodeSessionId,
-  cacheVsCodeDeviceId,
-} from "./services/vscode-env"
 
 interface RunServerOptions {
   host: string
   port: number
   verbose: boolean
   githubToken?: string
-  claudeCode: boolean
   showToken: boolean
   proxyEnv: boolean
 }
 
-let _activeBunServer: ReturnType<typeof Bun.serve> | undefined
 type GitHubTokenSource = "cli" | "env" | "file"
 
 // The environment is preferred over the token file so the token never has to
@@ -76,10 +67,8 @@ async function resolveGitHubToken(
 async function setupCopilotMode(
   githubToken: string,
   source: GitHubTokenSource,
-  serverUrl: string,
-  claudeCode: boolean,
 ): Promise<void> {
-  state.githubToken = githubToken
+  state.githubTokenSource = source
   consola.info(
     source === "cli" ? "Using provided GitHub token"
     : source === "env" ?
@@ -87,84 +76,10 @@ async function setupCopilotMode(
     : "Using GitHub token from local file",
   )
 
-  await logUser()
-
-  await cacheVSCodeVersion()
-  cacheMacMachineId()
-  cacheVsCodeSessionId()
-  await cacheVsCodeDeviceId()
-
-  await setupCopilotToken()
-  await cacheModels()
-
-  consola.info(
-    `Available models: \n${state.models?.data.map((model) => `- ${model.id}`).join("\n")}`,
-  )
-
-  if (claudeCode) {
-    runClaudeCode(serverUrl)
-  }
+  await setupCopilotRuntime(githubToken)
 }
 
-function runClaudeCode(serverUrl: string): void {
-  consola.log(
-    "\n💡 Tip: The --claude-code flag simply generates a clipboard command for launching Claude Code. \n"
-      + "All models remain fully accessible without this flag, just configure the model ID directly in your settings.json file.",
-  )
-
-  invariant(state.models, "Models should be loaded by now")
-
-  // Default to the latest available model for each Claude Code size tier so
-  // opus maps to opus, sonnet maps to sonnet, and haiku maps to haiku.
-  const opusModel = getLatestModelForFamily("opus")?.id
-  const sonnetModel = getLatestModelForFamily("sonnet")?.id
-  const haikuModel = getLatestModelForFamily("haiku")?.id
-
-  consola.info(
-    "Selected default Claude Code models:\n"
-      + `- Opus:   ${opusModel ?? "(none available)"}\n`
-      + `- Sonnet: ${sonnetModel ?? "(none available)"}\n`
-      + `- Haiku:  ${haikuModel ?? "(none available)"}`,
-  )
-
-  const command = generateEnvScript(
-    {
-      ANTHROPIC_BASE_URL: serverUrl,
-      ANTHROPIC_AUTH_TOKEN: "dummy",
-      ANTHROPIC_MODEL: sonnetModel ?? opusModel,
-      ANTHROPIC_DEFAULT_OPUS_MODEL: opusModel,
-      ANTHROPIC_DEFAULT_SONNET_MODEL: sonnetModel,
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: haikuModel,
-      CLAUDE_CODE_USE_VERTEX: "0",
-      CLAUDE_CODE_USE_BEDROCK: "0",
-      DISABLE_NON_ESSENTIAL_MODEL_CALLS: "1",
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
-      CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false",
-      CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "true",
-      CLAUDE_CODE_ENABLE_AWAY_SUMMARY: "0",
-      CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
-      CLAUDE_CODE_EFFORT_LEVEL: "max",
-      MCP_CONNECT_TIMEOUT_MS: "20000",
-    },
-    "claude",
-  )
-
-  try {
-    clipboard.writeSync(command)
-    consola.success("Copied Claude Code command to clipboard!")
-  } catch {
-    consola.warn(
-      "Failed to copy to clipboard. Here is the Claude Code command:",
-    )
-    consola.log(command)
-  }
-}
-
-async function setupProviderMode(
-  serverUrl: string,
-  claudeCode: boolean,
-): Promise<void> {
+async function setupProviderMode(): Promise<void> {
   const enabledProviders = listEnabledProviders()
 
   if (enabledProviders.length > 0) {
@@ -172,12 +87,18 @@ async function setupProviderMode(
     return
   }
 
+  if (!isGitHubCopilotEnabled()) {
+    throw new Error(
+      "No enabled providers found. Enable GitHub Copilot with `copilot-api provider enable github-copilot`, or enable another configured provider.",
+    )
+  }
+
   consola.info("No enabled providers found. Setting one up...")
   await runProviderSetup()
 
-  if (state.githubToken) {
+  if (state.githubToken && isGitHubCopilotEnabled()) {
     // The setup flow persisted the token with the credential store.
-    await setupCopilotMode(state.githubToken, "file", serverUrl, claudeCode)
+    await setupCopilotMode(state.githubToken, "file")
     return
   }
 
@@ -195,9 +116,6 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   tlsModule.enableSystemCACompat()
 
   consola.options.throttle = 0
-
-  await ensurePaths()
-  consola.addReporter(createWarningFileReporter())
 
   mergeConfigWithDefaults()
 
@@ -226,36 +144,53 @@ export async function runServer(options: RunServerOptions): Promise<void> {
 
   state.showToken = options.showToken
 
+  await ensurePaths()
+  consola.addReporter(createWarningFileReporter())
+  await startModelsDevCache()
+
   const serverUrl = formatServerUrl(binding.clientHostname, options.port)
 
-  const resolvedGitHubToken = await resolveGitHubToken(options.githubToken)
-  if (resolvedGitHubToken) {
+  const resolvedGitHubToken =
+    isGitHubCopilotEnabled() ?
+      await resolveGitHubToken(options.githubToken)
+    : null
+  if (resolvedGitHubToken && isGitHubCopilotEnabled()) {
     await setupCopilotMode(
       resolvedGitHubToken.token,
       resolvedGitHubToken.source,
-      serverUrl,
-      options.claudeCode,
     )
   } else {
-    await setupProviderMode(serverUrl, options.claudeCode)
+    await setupProviderMode()
   }
 
   consola.box(
-    `🌐 Usage Viewer: ${serverUrl}/usage-viewer?endpoint=${serverUrl}/usage`,
+    `🌐 Dashboard Viewer: ${serverUrl}/usage-viewer?endpoint=${serverUrl}/usage`,
   )
 
   const { createServer } = await import("./server")
-  const server = createServer({ networkExposed: binding.networkExposed })
+  const plugins = await loadGatewayPlugins(process.env.COPILOT_API_PLUGINS, {
+    port: options.port,
+    baseDir: PATHS.APP_DIR,
+  })
+  if (plugins) registerProcessCleanup(() => plugins.close())
+  const server = createServer({
+    networkExposed: binding.networkExposed,
+    port: options.port,
+    plugins,
+  })
+
+  const { startTokenUsageRetention } = await import("./lib/token-usage/store")
+  await startTokenUsageRetention()
 
   if (typeof Bun !== "undefined") {
-    if (_activeBunServer) {
-      throw new Error("Bun server is already running")
-    }
-    _activeBunServer = Bun.serve({
-      fetch(request, bunServer) {
-        const url = new URL(request.url)
+    const bunServer = Bun.serve<ResponsesWebSocketData, Record<string, never>>({
+      hostname: binding.hostname,
+      port: options.port,
+      idleTimeout: 0,
+      fetch(request, socketServer) {
+        const path = new URL(request.url).pathname
         if (
-          url.pathname === "/responses"
+          (path === "/responses" || path === "/v1/responses")
           && request.headers.get("upgrade")?.toLowerCase() === "websocket"
         ) {
           const headers = Object.fromEntries(request.headers)
@@ -263,46 +198,40 @@ export async function runServer(options: RunServerOptions): Promise<void> {
           const connectionId = crypto.randomUUID()
           headers["x-gateway-connection-id"] = connectionId
           if (
-            bunServer.upgrade(request, {
-              data: { activeRequest: undefined, connectionId, headers },
-            })
+            socketServer.upgrade(request, { data: { connectionId, headers } })
           ) {
             return
           }
           return new Response("WebSocket upgrade failed", { status: 500 })
         }
-
         return server.fetch(request)
       },
-      hostname: binding.hostname,
-      idleTimeout: 0,
-      port: options.port,
       websocket: {
-        // Codex sends the full uncompressed history in one frame. Accept it
-        // before limitResponsesWebSocketPayload reduces it for Copilot.
         maxPayloadLength: 256 * 1024 * 1024,
         close(socket) {
-          closeResponsesWebSocket(socket as unknown as ResponsesWebSocket)
+          closeResponsesWebSocket(socket)
         },
         message(socket, message) {
-          void handleResponsesWebSocketMessage(
-            server,
-            socket as unknown as ResponsesWebSocket,
-            message,
-          ).catch((error: unknown) => {
-            consola.error("Responses WebSocket request failed:", error)
-            socket.close(1011, "Responses request failed")
-          })
+          void handleResponsesWebSocketMessage(server, socket, message).catch(
+            (error: unknown) => {
+              consola.error("Responses WebSocket request failed:", error)
+              socket.close(1011, "Responses request failed")
+            },
+          )
         },
       },
     })
+    registerProcessCleanup(() => bunServer.stop(true))
     return
   }
 
   serve({
-    fetch: server.fetch as ServerHandler,
+    fetch: server.fetch,
     hostname: binding.hostname,
     port: options.port,
+    bun: {
+      idleTimeout: 0,
+    },
   })
 }
 
@@ -321,7 +250,7 @@ export const start = defineCommand({
       alias: "p",
       type: "string",
       default: "4141",
-      description: "Port to listen on",
+      description: "Port to listen on (1-65535)",
     },
     verbose: {
       alias: "v",
@@ -335,13 +264,6 @@ export const start = defineCommand({
       description:
         "Provide GitHub token directly (must be generated using the `auth` subcommand)",
     },
-    "claude-code": {
-      alias: "c",
-      type: "boolean",
-      default: false,
-      description:
-        "Generate a command to launch Claude Code with Copilot API config",
-    },
     "show-token": {
       type: "boolean",
       default: false,
@@ -353,15 +275,42 @@ export const start = defineCommand({
       description: "Initialize proxy from environment variables",
     },
   },
-  run({ args }) {
+  async run({ args }) {
+    const port = parseServerPort(args.port)
+    if (port === null) {
+      return
+    }
+
     return runServer({
       host: args.host,
-      port: Number.parseInt(args.port, 10),
+      port,
       verbose: args.verbose,
       githubToken: args["github-token"],
-      claudeCode: args["claude-code"],
       showToken: args["show-token"],
       proxyEnv: args["proxy-env"],
     })
   },
 })
+
+export function parseServerPort(value: string): number | null {
+  const trimmed = value.trim()
+  if (!/^[0-9]+$/.test(trimmed)) {
+    rejectServerPort(value)
+    return null
+  }
+
+  const port = Number(trimmed)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    rejectServerPort(value)
+    return null
+  }
+
+  return port
+}
+
+function rejectServerPort(value: string): void {
+  process.stderr.write(
+    `Invalid port ${JSON.stringify(value)}. Usage: copilot-api start --port <1-65535>\n`,
+  )
+  process.exitCode = 1
+}

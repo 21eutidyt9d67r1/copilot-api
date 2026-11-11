@@ -3,18 +3,15 @@ import type { Context } from "hono"
 import { expect, test } from "bun:test"
 import { createHash, randomUUID } from "node:crypto"
 
-import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
+import { requestContext } from "~/lib/request-context"
 
-import { getRootSessionId, getUUID } from "~/lib/utils"
-
-const jsonStyleUserId = JSON.stringify({
-  device_id: "3f4a1b7c8d9e0f1234567890abcdef1234567890abcdef1234567890abcdef12",
-  account_uuid: "",
-  session_id: "2c4e1cf0-7a67-4d2e-9a4b-1d16d3f44752",
-})
-
-const legacyStyleUserId =
-  "user_8b7e2c1d4f6a9b3c0d1e2f3456789abcdeffedcba9876543210fedcba1234567_account__session_7d0e2f61-4b5c-4a9d-8f11-2c3d4e5f6a7b"
+import {
+  getPromptCacheKey,
+  getRootSessionId,
+  getRootSessionIdFromHeaders,
+  getSessionAffinityFromHeaders,
+  getUUID,
+} from "~/lib/utils"
 
 const getLegacyUUID = (content: string): string => {
   const hash32 = createHash("sha256").update(content).digest("hex").slice(0, 32)
@@ -57,42 +54,122 @@ test("prints randomUUID and deterministic UUID for comparison", () => {
   expect(random).not.toBe(derived)
 })
 
-test("getRootSessionId supports JSON-like user_id metadata", () => {
-  const anthropicPayload = {
-    model: "claude-3-5-sonnet",
-    messages: [],
-    max_tokens: 0,
-    metadata: {
-      user_id: jsonStyleUserId,
+const headerDerivationCases: Array<{
+  headers: Record<string, string>
+  expected?: string
+}> = [
+  {
+    headers: {
+      "x-claude-code-session-id": " claude-root ",
+      "session-id": "other",
     },
-  } as AnthropicMessagesPayload
-  const context = {
-    req: {
-      header: (_name: string) => undefined,
+    expected: "claude-root",
+  },
+  {
+    headers: { "x-claude-code-session-id": " ", "session-id": "legacy" },
+    expected: "legacy",
+  },
+  {
+    headers: {
+      "session-id": " session-1 ",
+      "x-root-session-id": "root-1",
+      "x-session-id": "leaf-1",
     },
-  } as unknown as Context
+    expected: "session-1",
+  },
+  {
+    headers: { "session-id": " ", "x-root-session-id": " root-1 " },
+    expected: "root-1",
+  },
+  { headers: { "x-session-id": "leaf-1" }, expected: "leaf-1" },
+  { headers: {}, expected: undefined },
+]
 
-  expect(getRootSessionId(anthropicPayload, context)).toBe(
-    getUUID("2c4e1cf0-7a67-4d2e-9a4b-1d16d3f44752"),
+test.each(headerDerivationCases)(
+  "getRootSessionIdFromHeaders resolves $expected",
+  ({ headers, expected }) => {
+    const context = {
+      req: {
+        header: (name: string) => new Headers(headers).get(name) ?? undefined,
+      },
+    } as unknown as Context
+
+    expect(getRootSessionIdFromHeaders(context)).toBe(expected)
+  },
+)
+
+test.each([
+  {
+    headers: {
+      "x-opencode-session-id": " opencode-1 ",
+      "x-session-affinity": "affinity-1",
+      "x-client-request-id": "client-1",
+      "thread-id": "thread-1",
+    },
+    expected: "opencode-1",
+  },
+  {
+    headers: {
+      "x-opencode-session-id": " ",
+      "x-session-affinity": "affinity-1",
+      "x-client-request-id": "client-1",
+      "thread-id": "thread-1",
+    },
+    expected: "affinity-1",
+  },
+  {
+    headers: {
+      "x-session-affinity": " ",
+      "x-client-request-id": "client-1",
+      "thread-id": "thread-1",
+    },
+    expected: "client-1",
+  },
+  { headers: { "thread-id": " thread-1 " }, expected: "thread-1" },
+  { headers: { "thread-id": " " }, expected: undefined },
+  {
+    headers: { "x-parent-session-id": "root", "x-session-id": "child" },
+    expected: undefined,
+  },
+  { headers: {}, expected: undefined },
+] as Array<{ headers: Record<string, string>; expected?: string }>)(
+  "getSessionAffinityFromHeaders resolves $expected",
+  ({ headers, expected }) => {
+    const context = {
+      req: {
+        header: (name: string) => new Headers(headers).get(name) ?? undefined,
+      },
+    } as unknown as Context
+
+    expect(getSessionAffinityFromHeaders(context)).toBe(expected)
+  },
+)
+
+test.each([
+  { rootSessionId: "root", sessionAffinity: "child", expected: "root" },
+  { rootSessionId: " root ", sessionAffinity: undefined, expected: "root" },
+  { rootSessionId: " ", sessionAffinity: " child ", expected: "child" },
+  { rootSessionId: undefined, sessionAffinity: "child", expected: "child" },
+  { rootSessionId: undefined, sessionAffinity: undefined, expected: null },
+])("uses trace sessions for interaction IDs and cache keys (%#)", (context) => {
+  requestContext.run(
+    {
+      ...context,
+      parentSessionId: "unrelated-parent",
+      traceId: "test-trace",
+      startTime: Date.now(),
+      userAgent: "test",
+    },
+    () => {
+      expect(getPromptCacheKey()).toBe(context.expected)
+      expect(getRootSessionId()).toBe(
+        context.expected ? getUUID(context.expected) : undefined,
+      )
+    },
   )
 })
 
-test("getRootSessionId keeps legacy parsing before JSON fallback", () => {
-  const anthropicPayload = {
-    model: "claude-3-5-sonnet",
-    messages: [],
-    max_tokens: 0,
-    metadata: {
-      user_id: legacyStyleUserId,
-    },
-  } as AnthropicMessagesPayload
-  const context = {
-    req: {
-      header: (_name: string) => undefined,
-    },
-  } as unknown as Context
-
-  expect(getRootSessionId(anthropicPayload, context)).toBe(
-    getUUID("7d0e2f61-4b5c-4a9d-8f11-2c3d4e5f6a7b"),
-  )
+test("has no interaction ID or cache key outside a trace session", () => {
+  expect(getRootSessionId()).toBeUndefined()
+  expect(getPromptCacheKey()).toBeNull()
 })

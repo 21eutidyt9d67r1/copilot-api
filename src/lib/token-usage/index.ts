@@ -19,9 +19,12 @@ export {
   closeUsageStore,
   getTokenUsageDailySummary,
   getTokenUsageEventsPage,
+  getTokenUsageSessionsPage,
   getTokenUsageSummary,
   normalizeOptionalToken,
   normalizeToken,
+  pruneTokenUsageEvents,
+  startTokenUsageRetention,
 } from "./store"
 
 export type {
@@ -34,6 +37,8 @@ export type {
   TokenUsageEventsPage,
   TokenUsageModelSummary,
   TokenUsagePeriod,
+  TokenUsageSessionsPage,
+  TokenUsageSessionSummary,
   TokenUsageSource,
   TokenUsageSummary,
   TokenUsageTotals,
@@ -41,6 +46,8 @@ export type {
 } from "./store"
 
 export interface TokenUsageEventInput extends UsageTokens {
+  upstreamRequestId?: string | null
+  serviceTier?: string | null
   endpoint: TokenUsageEndpoint
   fallbackSessionId?: string | null
   model: string
@@ -53,6 +60,7 @@ export interface TokenUsageEventInput extends UsageTokens {
 }
 
 interface TokenUsageRecorderOptions {
+  serviceTier?: string | null
   endpoint: TokenUsageEndpoint
   fallbackSessionId?: string | null
   model: string
@@ -79,6 +87,7 @@ interface TokenUsageEventMap {
 }
 
 const tokenUsageEventBus = new EventBus<TokenUsageEventMap>()
+const USER_AGENT_MAX_LENGTH = 64
 
 function resolveTraceId(traceId: string | null | undefined): string {
   return (
@@ -90,8 +99,10 @@ export function resolveTokenUsageSessionId(
   sessionId: string | null | undefined,
   fallbackSessionId?: string | null,
 ): string {
+  const store = requestContext.getStore()
   return (
-    requestContext.getStore()?.sessionAffinity?.trim()
+    store?.sessionAffinity?.trim()
+    || store?.rootSessionId?.trim()
     || sessionId?.trim()
     || fallbackSessionId?.trim()
     || ""
@@ -108,13 +119,18 @@ function resolveUserId(input: TokenUsageEventInput): string {
 function toPersistedEvent(
   input: TokenUsageEventInput,
 ): PersistedTokenUsageEvent | null {
-  if (!hasAnyToken(input)) {
+  const now = new Date()
+  const cost = resolveTokenUsageCost({ ...input, at: now })
+  if (!hasAnyToken(input) && !cost) {
     return null
   }
 
-  const now = new Date()
-  const cost = resolveTokenUsageCost({ ...input, at: now })
+  const timing = requestContext.getStore()?.requestTiming
   return {
+    request_id: timing?.id ?? null,
+    first_token_ms: timing?.firstTokenMs ?? null,
+    duration_ms: timing?.durationMs ?? null,
+    request_outcome: timing?.outcome ?? null,
     cache_creation_input_tokens: normalizeToken(
       input.cache_creation_input_tokens,
     ),
@@ -140,7 +156,12 @@ function toPersistedEvent(
     total_cost_nanos: cost?.total_cost_nanos ?? null,
     total_tokens: resolveTotalTokens(input),
     trace_id: resolveTraceId(input.traceId),
+    user_agent: (requestContext.getStore()?.userAgent ?? "").slice(
+      0,
+      USER_AGENT_MAX_LENGTH,
+    ),
     user_id: resolveUserId(input),
+    upstream_request_id: input.upstreamRequestId?.trim() || null,
   }
 }
 
@@ -152,12 +173,22 @@ export function recordTokenUsageEvent(input: TokenUsageEventInput): void {
     return
   }
 
+  const observer = requestContext.getStore()?.pluginRequest
+  const timing = requestContext.getStore()?.requestTiming
+  if (timing) timing.hasUsage = true
+  observer?.setSessionId(event.session_id)
+  observer?.recordUsage(event)
   tokenUsageEventBus.publish("token_usage.recorded", event)
 }
 
 export function createTokenUsageRecorder(
   options: TokenUsageRecorderOptions,
 ): (usage: UsageTokens) => void {
+  requestContext
+    .getStore()
+    ?.pluginRequest?.setSessionId(
+      resolveTokenUsageSessionId(options.sessionId, options.fallbackSessionId),
+    )
   return (usage) => {
     recordTokenUsageEvent({
       ...usage,
@@ -245,6 +276,7 @@ export function normalizeOpenAIUsage(
 export function normalizeResponsesUsage(
   usage:
     | {
+        cost?: number
         input_tokens?: number
         input_tokens_details?: {
           cached_tokens?: number
@@ -268,6 +300,7 @@ export function normalizeResponsesUsage(
       cache_creation_input_tokens: cacheWriteTokens,
     }),
     cache_read_input_tokens: cachedTokens,
+    cost: normalizeOptionalCost(usage?.cost),
     input_tokens: Math.max(0, inputTokens - cachedTokens - cacheWriteTokens),
     output_tokens: normalizeToken(usage?.output_tokens),
     total_tokens: normalizeOptionalToken(usage?.total_tokens),

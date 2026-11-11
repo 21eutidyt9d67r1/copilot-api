@@ -27,6 +27,8 @@ export interface WriteCodexCredentialsOptions {
   alias?: string
   // Refresh paths pass false so that a removed account is never re-created.
   insertIfMissing?: boolean
+  // A refresh must not overwrite credentials from a newer sign-in.
+  expectedRefreshToken?: string
 }
 
 interface CodexCredentialLockMetadata {
@@ -122,7 +124,11 @@ async function removeStaleCodexCredentialLock(lockPath: string): Promise<void> {
     content = lockContent
     modifiedAt = stats.mtimeMs
   } catch (error) {
-    if (isRetryableCodexLockReadError(error)) {
+    if (
+      (isNodeError(error) && error.code === "ENOENT")
+      || (await isCodexCredentialLockContention(error, lockPath))
+    ) {
+      // A Windows lock can become temporarily unreadable while it is removed.
       return
     }
     throw error
@@ -143,22 +149,14 @@ async function removeStaleCodexCredentialLock(lockPath: string): Promise<void> {
     }
     await fs.unlink(lockPath)
   } catch (error) {
-    if (isRetryableCodexLockReadError(error)) {
+    if (
+      (isNodeError(error) && error.code === "ENOENT")
+      || (await isCodexCredentialLockContention(error, lockPath))
+    ) {
       return
     }
     throw error
   }
-}
-
-function isRetryableCodexLockReadError(error: unknown): boolean {
-  // An active writer can briefly deny reads while closing/removing its lock
-  // on Windows. Leave the lock intact and retry within the acquisition deadline.
-  return (
-    isNodeError(error)
-    && (error.code === "ENOENT"
-      || (process.platform === "win32"
-        && (error.code === "EPERM" || error.code === "EACCES")))
-  )
 }
 
 async function acquireCodexCredentialLock(
@@ -250,6 +248,14 @@ export function withCodexAccountMutationLock<T>(
   )
 }
 
+// Use the same cross-process lock for OAuth refreshes and new sign-ins.
+export function withCredentialFileLock<T>(
+  credentialPath: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return withCodexCredentialLock(operation, `${credentialPath}.lock`)
+}
+
 async function readOptionalFile(filePath: string): Promise<string | null> {
   try {
     return await fs.readFile(filePath, "utf8")
@@ -275,9 +281,13 @@ function normalizeCodexCredentials(
   const candidate = credentials as Partial<CodexCredentials>
   if (
     typeof candidate.accessToken !== "string"
+    || !candidate.accessToken.trim()
     || typeof candidate.refreshToken !== "string"
+    || !candidate.refreshToken.trim()
     || typeof candidate.expiresAt !== "number"
+    || !Number.isFinite(candidate.expiresAt)
     || typeof candidate.accountId !== "string"
+    || !candidate.accountId.trim()
   ) {
     return null
   }
@@ -287,60 +297,6 @@ function normalizeCodexCredentials(
     refreshToken: candidate.refreshToken,
     expiresAt: candidate.expiresAt,
     accountId: candidate.accountId,
-  }
-}
-
-function getJwtExpiration(accessToken: string): number | null {
-  const encodedPayload = accessToken.split(".")[1]
-  if (!encodedPayload) {
-    return null
-  }
-
-  try {
-    const payload = JSON.parse(
-      Buffer.from(encodedPayload, "base64url").toString("utf8"),
-    ) as { exp?: unknown }
-    return typeof payload.exp === "number" ? payload.exp * 1000 : null
-  } catch {
-    return null
-  }
-}
-
-function normalizeCodexCliCredentials(
-  credentials: unknown,
-): CodexCredentials | null {
-  if (!credentials || typeof credentials !== "object") {
-    return null
-  }
-
-  const tokens = (credentials as { tokens?: unknown }).tokens
-  if (!tokens || typeof tokens !== "object") {
-    return null
-  }
-
-  const candidate = tokens as {
-    access_token?: unknown
-    account_id?: unknown
-    refresh_token?: unknown
-  }
-  if (
-    typeof candidate.access_token !== "string"
-    || typeof candidate.refresh_token !== "string"
-    || typeof candidate.account_id !== "string"
-  ) {
-    return null
-  }
-
-  const expiresAt = getJwtExpiration(candidate.access_token)
-  if (!expiresAt) {
-    return null
-  }
-
-  return {
-    accessToken: candidate.access_token,
-    refreshToken: candidate.refresh_token,
-    expiresAt,
-    accountId: candidate.account_id,
   }
 }
 
@@ -439,9 +395,10 @@ function normalizeCodexCredentialStore(
 
 async function writeCodexCredentialStoreUnlocked(
   store: CodexCredentialStoreV1,
+  credentialPath: string = PATHS.CODEX_CREDENTIAL_PATH,
 ): Promise<void> {
   await writeProtectedFile(
-    PATHS.CODEX_CREDENTIAL_PATH,
+    credentialPath,
     `${JSON.stringify(store, null, 2)}\n`,
   )
 }
@@ -464,214 +421,283 @@ export async function writeGitHubToken(token: string): Promise<void> {
   await writeProtectedFile(PATHS.GITHUB_TOKEN_PATH, token.trim())
 }
 
-export async function readCodexCredentialStore(): Promise<CodexCredentialStoreV1 | null> {
-  const raw = await readOptionalFile(PATHS.CODEX_CREDENTIAL_PATH)
-  if (!raw?.trim()) {
-    const credentials = await readCodexCliCredentials()
-    return credentials ? normalizeCodexCredentialStore(credentials) : null
+export function createOAuthCredentialStore(
+  providerLabel: string,
+  credentialPath: () => string,
+  readFallback?: () => Promise<CodexCredentials | null>,
+) {
+  async function readStore(): Promise<CodexCredentialStoreV1 | null> {
+    const raw = await readOptionalFile(credentialPath())
+    if (!raw?.trim()) {
+      const fallback = await readFallback?.()
+      return fallback ? normalizeCodexCredentialStore(fallback) : null
+    }
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw) as unknown
+    } catch (error) {
+      throw new Error(
+        `${providerLabel} credentials file is not valid JSON: ${credentialPath()}`,
+        {
+          cause: error,
+        },
+      )
+    }
+
+    const store = normalizeCodexCredentialStore(parsed)
+    if (!store) {
+      throw new Error(
+        `${providerLabel} credentials file is missing required fields: ${credentialPath()}`,
+      )
+    }
+
+    return store
   }
 
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw) as unknown
-  } catch (error) {
-    throw new Error(
-      `Codex credentials file is not valid JSON: ${PATHS.CODEX_CREDENTIAL_PATH}`,
-      {
-        cause: error,
-      },
-    )
+  async function readCredentials(
+    accountId?: string,
+  ): Promise<CodexCredentials | null> {
+    const store = await readStore()
+    if (!store || store.accounts.length === 0) {
+      return null
+    }
+
+    const normalizedAccountId = accountId?.trim()
+    if (normalizedAccountId) {
+      return (
+        store.accounts.find(
+          (account) => account.accountId === normalizedAccountId,
+        ) ?? null
+      )
+    }
+
+    if (store.accounts.length > 1) {
+      throw new Error(
+        `Multiple ${providerLabel} accounts found but no account is selected`,
+      )
+    }
+
+    return store.accounts[0]
   }
 
-  const store = normalizeCodexCredentialStore(parsed)
-  if (!store) {
-    throw new Error(
-      `Codex credentials file is missing required fields: ${PATHS.CODEX_CREDENTIAL_PATH}`,
-    )
+  async function writeCredentials(
+    credentials: CodexCredentials,
+    options: WriteCodexCredentialsOptions = {},
+  ): Promise<void> {
+    const normalizedCredentials = normalizeCodexCredentials(credentials)
+    if (!normalizedCredentials) {
+      throw new Error(
+        `${providerLabel} credentials are missing required fields`,
+      )
+    }
+
+    await withCredentialFileLock(credentialPath(), async () => {
+      const store = (await readStore()) ?? {
+        version: 1 as const,
+        accounts: [],
+      }
+      const accountIdSelector = normalizeCodexAccountSelector(
+        normalizedCredentials.accountId,
+      )
+      const existingIndex = store.accounts.findIndex(
+        (account) => account.accountId === normalizedCredentials.accountId,
+      )
+      if (existingIndex < 0 && options.insertIfMissing === false) {
+        // Update-only writes come from credential refreshes. A missing row means
+        // the account was removed while this process still held its credentials
+        // in memory (for example a server that was not restarted after switching
+        // accounts), so inserting it again would silently undo the removal.
+        return
+      }
+
+      const existingRefreshToken = store.accounts[existingIndex]?.refreshToken
+      if (
+        options.expectedRefreshToken !== undefined
+        && existingRefreshToken !== options.expectedRefreshToken
+        && existingRefreshToken !== normalizedCredentials.refreshToken
+      ) {
+        return
+      }
+
+      if (
+        existingIndex < 0
+        && store.accounts.some(
+          (account) =>
+            normalizeCodexAccountSelector(account.accountId)
+            === accountIdSelector,
+        )
+      ) {
+        throw new Error(
+          `${providerLabel} account id '${normalizedCredentials.accountId}' is already in use`,
+        )
+      }
+      if (existingIndex < 0 && store.accounts.length >= MAX_CODEX_ACCOUNTS) {
+        throw new Error(
+          `${providerLabel} supports at most ${MAX_CODEX_ACCOUNTS} accounts`,
+        )
+      }
+      if (
+        store.accounts.some(
+          (account, index) =>
+            index !== existingIndex
+            && account.alias
+            && normalizeCodexAccountSelector(account.alias)
+              === accountIdSelector,
+        )
+      ) {
+        throw new Error(
+          `${providerLabel} account id '${normalizedCredentials.accountId}' conflicts with another account alias`,
+        )
+      }
+
+      const alias = options.alias?.trim()
+      if (alias) {
+        const aliasSelector = normalizeCodexAccountSelector(alias)
+        if (
+          store.accounts.some(
+            (account, index) =>
+              index !== existingIndex
+              && account.alias
+              && normalizeCodexAccountSelector(account.alias) === aliasSelector,
+          )
+        ) {
+          throw new Error(
+            `${providerLabel} account alias '${alias}' is already in use`,
+          )
+        }
+        if (
+          store.accounts.some(
+            (account, index) =>
+              index !== existingIndex
+              && normalizeCodexAccountSelector(account.accountId)
+                === aliasSelector,
+          )
+        ) {
+          throw new Error(
+            `${providerLabel} account alias '${alias}' conflicts with another account id`,
+          )
+        }
+      }
+
+      const existingAccount =
+        existingIndex >= 0 ? store.accounts[existingIndex] : undefined
+      const nextAccount: CodexStoredAccount = {
+        ...normalizedCredentials,
+        ...(alias ? { alias }
+        : existingAccount?.alias ? { alias: existingAccount.alias }
+        : {}),
+      }
+      const accounts = [...store.accounts]
+      if (existingIndex >= 0) {
+        accounts[existingIndex] = nextAccount
+      } else {
+        accounts.push(nextAccount)
+      }
+
+      await writeCodexCredentialStoreUnlocked(
+        { version: 1, accounts },
+        credentialPath(),
+      )
+    })
   }
 
-  return store
+  async function removeCredentials(
+    accountId: string,
+  ): Promise<CodexStoredAccount> {
+    const normalizedAccountId = accountId.trim()
+    if (!normalizedAccountId) {
+      throw new Error(`${providerLabel} account id must be a non-empty string`)
+    }
+
+    return await withCredentialFileLock(credentialPath(), async () => {
+      const store = await readStore()
+      const index =
+        store?.accounts.findIndex(
+          (account) => account.accountId === normalizedAccountId,
+        ) ?? -1
+      if (!store || index < 0) {
+        throw new Error(
+          `${providerLabel} account '${normalizedAccountId}' was not found`,
+        )
+      }
+
+      const removedAccount = store.accounts[index]
+      const accounts = store.accounts.filter(
+        (_account, accountIndex) => accountIndex !== index,
+      )
+      await writeCodexCredentialStoreUnlocked(
+        { version: 1, accounts },
+        credentialPath(),
+      )
+
+      return removedAccount
+    })
+  }
+
+  return { readStore, readCredentials, writeCredentials, removeCredentials }
 }
 
-export async function readCodexCredentials(
-  accountId?: string,
-): Promise<CodexCredentials | null> {
-  const store = await readCodexCredentialStore()
-  if (!store || store.accounts.length === 0) {
-    return null
-  }
-
-  const normalizedAccountId = accountId?.trim()
-  if (normalizedAccountId) {
-    return (
-      store.accounts.find(
-        (account) => account.accountId === normalizedAccountId,
-      ) ?? null
-    )
-  }
-
-  if (store.accounts.length > 1) {
-    throw new Error("Multiple Codex accounts found but no account is selected")
-  }
-
-  return store.accounts[0]
-}
+const codexCredentialStore = createOAuthCredentialStore(
+  "Codex",
+  () => PATHS.CODEX_CREDENTIAL_PATH,
+  readCodexCliCredentials,
+)
 
 async function readCodexCliCredentials(): Promise<CodexCredentials | null> {
   const raw = await readOptionalFile(PATHS.CODEX_CLI_CREDENTIAL_PATH)
-  if (!raw?.trim()) {
-    return null
-  }
-
-  let parsed: unknown
+  if (!raw?.trim()) return null
+  let value: unknown
   try {
-    parsed = JSON.parse(raw) as unknown
+    value = JSON.parse(raw) as unknown
   } catch (error) {
     throw new Error(
       `Codex CLI credentials file is not valid JSON: ${PATHS.CODEX_CLI_CREDENTIAL_PATH}`,
       { cause: error },
     )
   }
-
-  const credentials = normalizeCodexCliCredentials(parsed)
-  if (!credentials) {
-    throw new Error(
-      `Codex CLI credentials file is missing required fields: ${PATHS.CODEX_CLI_CREDENTIAL_PATH}`,
-    )
+  const tokens =
+    value && typeof value === "object" && "tokens" in value ?
+      value.tokens
+    : undefined
+  if (
+    !tokens
+    || typeof tokens !== "object"
+    || !("access_token" in tokens)
+    || typeof tokens.access_token !== "string"
+    || !("refresh_token" in tokens)
+    || typeof tokens.refresh_token !== "string"
+    || !("account_id" in tokens)
+    || typeof tokens.account_id !== "string"
+  ) {
+    throw new Error("Codex CLI credentials file is missing required fields")
   }
-
-  return credentials
-}
-
-export async function writeCodexCredentials(
-  credentials: CodexCredentials,
-  options: WriteCodexCredentialsOptions = {},
-): Promise<void> {
-  const normalizedCredentials = normalizeCodexCredentials(credentials)
-  if (!normalizedCredentials) {
-    throw new Error("Codex credentials are missing required fields")
+  let exp: unknown
+  try {
+    const encoded = tokens.access_token.split(".")[1] ?? ""
+    const claims = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8"),
+    ) as { exp?: unknown }
+    exp = claims.exp
+  } catch (error) {
+    throw new Error("Codex CLI access token has invalid expiration", {
+      cause: error,
+    })
   }
-
-  await withCodexCredentialLock(async () => {
-    const store = (await readCodexCredentialStore()) ?? {
-      version: 1 as const,
-      accounts: [],
-    }
-    const accountIdSelector = normalizeCodexAccountSelector(
-      normalizedCredentials.accountId,
-    )
-    const existingIndex = store.accounts.findIndex(
-      (account) => account.accountId === normalizedCredentials.accountId,
-    )
-    if (existingIndex < 0 && options.insertIfMissing === false) {
-      // Update-only writes come from credential refreshes. A missing row means
-      // the account was removed while this process still held its credentials
-      // in memory (for example a server that was not restarted after switching
-      // accounts), so inserting it again would silently undo the removal.
-      return
-    }
-
-    if (
-      existingIndex < 0
-      && store.accounts.some(
-        (account) =>
-          normalizeCodexAccountSelector(account.accountId)
-          === accountIdSelector,
-      )
-    ) {
-      throw new Error(
-        `Codex account id '${normalizedCredentials.accountId}' is already in use`,
-      )
-    }
-    if (existingIndex < 0 && store.accounts.length >= MAX_CODEX_ACCOUNTS) {
-      throw new Error(`Codex supports at most ${MAX_CODEX_ACCOUNTS} accounts`)
-    }
-    if (
-      store.accounts.some(
-        (account, index) =>
-          index !== existingIndex
-          && account.alias
-          && normalizeCodexAccountSelector(account.alias) === accountIdSelector,
-      )
-    ) {
-      throw new Error(
-        `Codex account id '${normalizedCredentials.accountId}' conflicts with another account alias`,
-      )
-    }
-
-    const alias = options.alias?.trim()
-    if (alias) {
-      const aliasSelector = normalizeCodexAccountSelector(alias)
-      if (
-        store.accounts.some(
-          (account, index) =>
-            index !== existingIndex
-            && account.alias
-            && normalizeCodexAccountSelector(account.alias) === aliasSelector,
-        )
-      ) {
-        throw new Error(`Codex account alias '${alias}' is already in use`)
-      }
-      if (
-        store.accounts.some(
-          (account, index) =>
-            index !== existingIndex
-            && normalizeCodexAccountSelector(account.accountId)
-              === aliasSelector,
-        )
-      ) {
-        throw new Error(
-          `Codex account alias '${alias}' conflicts with another account id`,
-        )
-      }
-    }
-
-    const existingAccount =
-      existingIndex >= 0 ? store.accounts[existingIndex] : undefined
-    const nextAccount: CodexStoredAccount = {
-      ...normalizedCredentials,
-      ...(alias ? { alias }
-      : existingAccount?.alias ? { alias: existingAccount.alias }
-      : {}),
-    }
-    const accounts = [...store.accounts]
-    if (existingIndex >= 0) {
-      accounts[existingIndex] = nextAccount
-    } else {
-      accounts.push(nextAccount)
-    }
-
-    await writeCodexCredentialStoreUnlocked({ version: 1, accounts })
-  })
-}
-
-export async function removeCodexCredentials(
-  accountId: string,
-): Promise<CodexStoredAccount> {
-  const normalizedAccountId = accountId.trim()
-  if (!normalizedAccountId) {
-    throw new Error("Codex account id must be a non-empty string")
+  if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= 0) {
+    throw new Error("Codex CLI access token has invalid expiration")
   }
-
-  return await withCodexCredentialLock(async () => {
-    const store = await readCodexCredentialStore()
-    const index =
-      store?.accounts.findIndex(
-        (account) => account.accountId === normalizedAccountId,
-      ) ?? -1
-    if (!store || index < 0) {
-      throw new Error(`Codex account '${normalizedAccountId}' was not found`)
-    }
-
-    const removedAccount = store.accounts[index]
-    const accounts = store.accounts.filter(
-      (_account, accountIndex) => accountIndex !== index,
-    )
-    await writeCodexCredentialStoreUnlocked({ version: 1, accounts })
-
-    return removedAccount
-  })
+  return {
+    accessToken: tokens.access_token,
+    refreshToken: tokens.refresh_token,
+    accountId: tokens.account_id,
+    expiresAt: exp * 1000,
+  }
 }
+export const readCodexCredentialStore = codexCredentialStore.readStore
+export const readCodexCredentials = codexCredentialStore.readCredentials
+export const writeCodexCredentials = codexCredentialStore.writeCredentials
+export const removeCodexCredentials = codexCredentialStore.removeCredentials
 
 export async function clearCodexCredentials(): Promise<void> {
   await withCodexCredentialLock(() =>

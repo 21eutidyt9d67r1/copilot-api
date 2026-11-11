@@ -3,10 +3,11 @@ import type { Context } from "hono"
 
 import { streamSSE } from "hono/streaming"
 
+import { guardChatCompletionsStream } from "~/lib/chat-completions-stream"
 import {
   type ModelConfig,
   type ResolvedProviderConfig,
-  resolveEffectiveProviderType,
+  resolveProviderConfigForModel,
 } from "~/lib/config"
 import {
   applyDashScopePreserveThinkingDefault,
@@ -14,6 +15,7 @@ import {
   isDashScopeAliyunProvider,
 } from "~/lib/dashscope"
 import { HTTPError } from "~/lib/error"
+import { recordChatCompletionFirstToken } from "~/lib/first-token"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { resolveProviderConfig } from "~/lib/provider-resolver"
 import { writeSSEIfConnected } from "~/lib/sse"
@@ -23,7 +25,6 @@ import {
   type UsageTokens,
 } from "~/lib/token-usage"
 import type {
-  ChatCompletionChunk,
   ChatCompletionResponse,
   ChatCompletionsPayload,
 } from "~/lib/types/chat-completions"
@@ -46,12 +47,11 @@ export async function handleProviderChatCompletionsForProvider(
   },
 ): Promise<Response> {
   const { payload, provider } = options
-  const providerConfig = await resolveProviderConfig(provider)
-  if (
-    !providerConfig
-    || resolveEffectiveProviderType(providerConfig, payload.model)
-      !== "openai-compatible"
-  ) {
+  const configuredProvider = await resolveProviderConfig(provider)
+  const providerConfig =
+    configuredProvider
+    && resolveProviderConfigForModel(configuredProvider, payload.model)
+  if (!providerConfig || providerConfig.type !== "openai-compatible") {
     return c.json(
       {
         error: {
@@ -176,13 +176,14 @@ const streamProviderChatCompletions = (
     let usage: UsageTokens = {}
 
     try {
-      for await (const chunk of events(upstreamResponse)) {
+      for await (const {
+        message: chunk,
+        completion: parsedChunk,
+      } of guardChatCompletionsStream(events(upstreamResponse))) {
         debugJson(logger, "provider.chat_completions.stream_chunk", chunk)
-        if (chunk.data && chunk.data !== "[DONE]") {
-          const parsedChunk = parseChatCompletionChunkData(chunk.data)
-          if (parsedChunk?.usage) {
-            usage = normalizeOpenAIUsage(parsedChunk.usage)
-          }
+        recordChatCompletionFirstToken(parsedChunk)
+        if (parsedChunk?.usage) {
+          usage = normalizeOpenAIUsage(parsedChunk.usage)
         }
 
         await writeSSEIfConnected(stream, {
@@ -194,14 +195,4 @@ const streamProviderChatCompletions = (
       options.recordUsage(usage)
     }
   })
-}
-
-const parseChatCompletionChunkData = (
-  data: string,
-): ChatCompletionChunk | null => {
-  try {
-    return JSON.parse(data) as ChatCompletionChunk
-  } catch {
-    return null
-  }
 }

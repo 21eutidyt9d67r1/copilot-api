@@ -59,8 +59,8 @@ const createResponsesPayload = (
   ...overrides,
 })
 
-const runWithSessionAffinity = <T>(
-  sessionAffinity: string | undefined,
+const runWithContext = <T>(
+  context: { rootSessionId?: string; sessionAffinity?: string },
   callback: () => T,
 ): T =>
   requestContext.run(
@@ -68,11 +68,17 @@ const runWithSessionAffinity = <T>(
       traceId: "test-trace",
       startTime: Date.now(),
       userAgent: "test-agent",
-      sessionAffinity,
+      sessionAffinity: context.sessionAffinity,
+      rootSessionId: context.rootSessionId,
       parentSessionId: undefined,
     },
     callback,
   )
+
+const runWithSessionAffinity = <T>(
+  sessionAffinity: string | undefined,
+  callback: () => T,
+): T => runWithContext({ sessionAffinity }, callback)
 
 const opencodeSessionHeader = (): string | undefined =>
   capturedHeaders?.["x-opencode-session"]
@@ -90,6 +96,50 @@ afterEach(() => {
 
 describe("opencode-go x-opencode-session header", () => {
   describe("messages", () => {
+    test("prefers the root session over session affinity and metadata", async () => {
+      const payload = createMessagesPayload({
+        metadata: { user_id: JSON.stringify({ session_id: "ses_json" }) },
+      })
+
+      await runWithContext(
+        { rootSessionId: "root-1", sessionAffinity: "affinity-1" },
+        () =>
+          forwardProviderMessages(
+            createProviderConfig(),
+            payload,
+            new Headers(),
+          ),
+      )
+
+      expect(opencodeSessionHeader()).toBe("root-1")
+    })
+
+    test("uses the root session when no affinity or metadata exists", async () => {
+      await runWithContext({ rootSessionId: "root-1" }, () =>
+        forwardProviderMessages(
+          createProviderConfig(),
+          createMessagesPayload(),
+          new Headers(),
+        ),
+      )
+
+      expect(opencodeSessionHeader()).toBe("root-1")
+    })
+
+    test("ignores a blank root session and falls back to affinity", async () => {
+      await runWithContext(
+        { rootSessionId: "  ", sessionAffinity: "affinity-1" },
+        () =>
+          forwardProviderMessages(
+            createProviderConfig(),
+            createMessagesPayload(),
+            new Headers(),
+          ),
+      )
+
+      expect(opencodeSessionHeader()).toBe("affinity-1")
+    })
+
     test("prefers session affinity over metadata user_id", async () => {
       const payload = createMessagesPayload({
         metadata: { user_id: JSON.stringify({ session_id: "ses_json" }) },
@@ -102,46 +152,18 @@ describe("opencode-go x-opencode-session header", () => {
       expect(opencodeSessionHeader()).toBe("affinity-1")
     })
 
-    test("parses session id from JSON metadata user_id", async () => {
-      const payload = createMessagesPayload({
-        metadata: { user_id: JSON.stringify({ session_id: "ses_json" }) },
-      })
-
+    test.each([
+      JSON.stringify({ session_id: "ses_json" }),
+      "user_abc_account_def_session_sess-legacy",
+      "plain-user",
+    ])("does not derive a session from metadata user_id %s", async (userId) => {
+      const payload = createMessagesPayload({ metadata: { user_id: userId } })
       await forwardProviderMessages(
         createProviderConfig(),
         payload,
         new Headers(),
       )
-
-      expect(opencodeSessionHeader()).toBe("ses_json")
-    })
-
-    test("parses session id from legacy metadata user_id", async () => {
-      const payload = createMessagesPayload({
-        metadata: { user_id: "user_abc_account_def_session_sess-legacy" },
-      })
-
-      await forwardProviderMessages(
-        createProviderConfig(),
-        payload,
-        new Headers(),
-      )
-
-      expect(opencodeSessionHeader()).toBe("sess-legacy")
-    })
-
-    test("falls back to raw user_id when no session can be parsed", async () => {
-      const payload = createMessagesPayload({
-        metadata: { user_id: "plain-user" },
-      })
-
-      await forwardProviderMessages(
-        createProviderConfig(),
-        payload,
-        new Headers(),
-      )
-
-      expect(opencodeSessionHeader()).toBe("plain-user")
+      expect(opencodeSessionHeader()).toBeUndefined()
     })
 
     test("omits header without session affinity or user_id", async () => {

@@ -85,52 +85,35 @@ describe("stageMultipartBodyToDisk", () => {
     expect(existsSync(staged.directory)).toBe(false)
   })
 
-  test("strips path separators from uploaded file names", async () => {
-    const formData = new FormData()
-    formData.append(
-      "image",
-      new Blob(["image-bytes"], { type: "image/png" }),
-      "../../evil.png",
-    )
+  test.each([
+    ["../../evil.png", "evil.png"],
+    ["capture?.png", "capture?.png"],
+  ])(
+    "stages %s safely and preserves the name %s",
+    async (name, expectedName) => {
+      const formData = new FormData()
+      formData.append(
+        "image",
+        new Blob(["image-bytes"], { type: "image/png" }),
+        name,
+      )
 
-    const staged = await stage(formData)
-    try {
-      expect(readdirSync(staged.directory)).toEqual(["0.upload"])
+      const staged = await stage(formData)
+      try {
+        expect(readdirSync(staged.directory)).toEqual(["0.upload"])
 
-      const roundTripped = await new Response(staged.formData).formData()
-      const image = roundTripped.get("image")
-      if (image === null || typeof image === "string") {
-        throw new Error("Expected the staged image to be a file")
+        const roundTripped = await new Response(staged.formData).formData()
+        const image = roundTripped.get("image")
+        if (image === null || typeof image === "string") {
+          throw new Error("Expected the staged image to be a file")
+        }
+        expect(image.name).toBe(expectedName)
+        expect(await image.text()).toBe("image-bytes")
+      } finally {
+        await staged.cleanup()
       }
-      expect(image.name).toBe("evil.png")
-      expect(await image.text()).toBe("image-bytes")
-    } finally {
-      await staged.cleanup()
-    }
-  })
-
-  test("keeps cross-platform file names out of temporary paths", async () => {
-    const formData = new FormData()
-    formData.append(
-      "image",
-      new Blob(["image-bytes"], { type: "image/png" }),
-      "capture?.png",
-    )
-
-    const staged = await stage(formData)
-    try {
-      expect(readdirSync(staged.directory)).toEqual(["0.upload"])
-      const roundTripped = await new Response(staged.formData).formData()
-      const image = roundTripped.get("image")
-      if (image === null || typeof image === "string") {
-        throw new Error("Expected the staged image to be a file")
-      }
-      expect(image.name).toBe("capture?.png")
-      expect(await image.text()).toBe("image-bytes")
-    } finally {
-      await staged.cleanup()
-    }
-  })
+    },
+  )
 
   test("rejects fields that exceed their byte limit instead of truncating", async () => {
     const formData = new FormData()
@@ -167,6 +150,67 @@ describe("stageMultipartBodyToDisk", () => {
     formData.set("prompt", "too many parts")
 
     await expectTooLarge(formData, { maxParts: 1 })
+  })
+
+  test("rejects multipart bodies with too many fields", async () => {
+    const formData = new FormData()
+    formData.set("model", "gpt-image-2")
+    formData.set("prompt", "too many fields")
+    await expectTooLarge(formData, { maxFields: 1 })
+  })
+
+  test("cleans incomplete uploads when the client cancels", async () => {
+    const before = listStagingDirectories()
+    const controller = new AbortController()
+    const original = multipartStagingDependencies.createWriteStream
+    multipartStagingDependencies.createWriteStream = (path) => {
+      queueMicrotask(() => controller.abort())
+      return original(path)
+    }
+    const body = new ReadableStream<Uint8Array>({
+      start(stream) {
+        stream.enqueue(
+          new TextEncoder().encode(
+            '--upload\r\nContent-Disposition: form-data; name="image"; filename="source.png"\r\nContent-Type: image/png\r\n\r\npartial-image',
+          ),
+        )
+      },
+    })
+    try {
+      await Promise.resolve(
+        expect(
+          stageMultipartBodyToDisk(
+            body,
+            "multipart/form-data; boundary=upload",
+            {},
+            controller.signal,
+          ),
+        ).rejects.toThrow(),
+      )
+      expect(listStagingDirectories()).toEqual(before)
+    } finally {
+      multipartStagingDependencies.createWriteStream = original
+    }
+  })
+
+  test("rejects invalid limits and already cancelled uploads before staging", async () => {
+    const before = listStagingDirectories()
+    await Promise.resolve(
+      expect(stage(new FormData(), { maxFiles: 0 })).rejects.toThrow(
+        "positive safe integer",
+      ),
+    )
+    await Promise.resolve(
+      expect(
+        stageMultipartBodyToDisk(
+          null,
+          "multipart/form-data; boundary=upload",
+          {},
+          AbortSignal.abort(),
+        ),
+      ).rejects.toThrow(),
+    )
+    expect(listStagingDirectories()).toEqual(before)
   })
 
   test("rejects file write failures without waiting for the request to end", async () => {

@@ -34,6 +34,8 @@ $settings = New-ScheduledTaskSettingsSet `
   -MultipleInstances IgnoreNew `
   -RestartCount 999 `
   -RestartInterval (New-TimeSpan -Minutes 1)
+# Task Scheduler priority 2 maps to AboveNormal.
+$settings.Priority = 2
 
 Register-ScheduledTask `
   -TaskName $TaskName `

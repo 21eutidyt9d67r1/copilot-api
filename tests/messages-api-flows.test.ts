@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import { Hono } from "hono"
+import { requestContext } from "~/lib/request-context"
 
 import type {
   AnthropicMessagesPayload,
@@ -11,7 +12,10 @@ import type {
   ChatCompletionResponse,
   ChatCompletionsPayload,
 } from "~/lib/types/chat-completions"
-import type { CreateMessagesReturn } from "~/services/copilot/create-messages"
+import type {
+  createMessages as createCopilotMessages,
+  CreateMessagesReturn,
+} from "~/services/copilot/create-messages"
 import type {
   CreateResponsesReturn,
   ResponsesPayload,
@@ -20,7 +24,10 @@ import type {
 } from "~/lib/types/responses"
 
 import { COMPACT_REQUEST } from "~/lib/compact"
+import { installModelsDevCatalog } from "~/lib/models-dev-cache"
 import { closeUsageStore, getTokenUsageEventsPage } from "~/lib/token-usage"
+
+import { modelsDevCatalogFixture } from "./fixtures/models-dev-catalog"
 
 const DB_PATH_ENV = "COPILOT_API_SQLITE_DB_PATH"
 
@@ -55,7 +62,11 @@ const createChatCompletions = mock(
   },
 )
 const createMessages = mock(
-  (payload: AnthropicMessagesPayload): Promise<CreateMessagesReturn> => {
+  (
+    payload: AnthropicMessagesPayload,
+    _anthropicBetaHeader: Parameters<typeof createCopilotMessages>[1],
+    _options: Parameters<typeof createCopilotMessages>[2],
+  ): Promise<CreateMessagesReturn> => {
     capturedMessagesPayload = payload
     return Promise.resolve(createMessagesResult(payload.model))
   },
@@ -125,6 +136,139 @@ afterEach(async () => {
   await closeUsageStore()
   Reflect.deleteProperty(process.env, DB_PATH_ENV)
 })
+
+test("Messages flow passes the inbound anthropic-version to the Copilot request", async () => {
+  const app = new Hono()
+  app.post("/", (c) =>
+    handleWithMessagesApi(
+      c,
+      {
+        model: "claude-sonnet-5",
+        max_tokens: 16,
+        messages: [{ role: "user", content: "hello" }],
+      },
+      {
+        logger,
+        requestId: "request-version-test",
+        anthropicBetaHeader: "context-management-2025-06-27",
+      },
+    ),
+  )
+
+  const response = await app.request("/", {
+    method: "POST",
+    headers: { "Anthropic-Version": "client-selected-version" },
+  })
+
+  expect(response.status).toBe(200)
+  expect(createMessages.mock.calls[0][1]).toBe("context-management-2025-06-27")
+  expect(createMessages.mock.calls[0][2].anthropicVersionHeader).toBe(
+    "client-selected-version",
+  )
+})
+
+test("messages Chat Completions flow shares the trace root cache key with dispatched subagents", async () => {
+  const response = await requestContext.run(
+    {
+      traceId: "test-cache",
+      startTime: Date.now(),
+      userAgent: "test",
+      rootSessionId: "root",
+      sessionAffinity: "child",
+      parentSessionId: undefined,
+    },
+    () =>
+      handleWithChatCompletions(
+        createContext(),
+        {
+          model: "gpt-test",
+          max_tokens: 128,
+          metadata: { user_id: JSON.stringify({ session_id: "root" }) },
+          messages: [{ role: "user", content: "hello" }],
+        },
+        {
+          logger,
+          requestId: "request-subagent",
+          subagentMarker: {
+            session_id: "child",
+            agent_id: "agent-a",
+            agent_type: "subagent",
+          },
+        },
+      ),
+  )
+
+  expect(response.status).toBe(200)
+  expect(capturedPayload?.prompt_cache_key).toBe("root")
+})
+
+test.each(["catalog", "live"])(
+  "messages Chat Completions flow preserves PDFs supported by %s metadata",
+  async (source) => {
+    const selectedModel = createModel([])
+    if (source === "live") {
+      selectedModel.capabilities.limits.vision = {
+        supported_media_types: ["application/pdf"],
+      }
+    }
+    installModelsDevCatalog({
+      ...modelsDevCatalogFixture,
+      "github-copilot": {
+        models: {
+          "gpt-test": {
+            id: "gpt-test",
+            modalities: {
+              input: source === "catalog" ? ["text", "pdf"] : ["text"],
+            },
+          },
+        },
+      },
+    })
+
+    try {
+      const response = await handleWithChatCompletions(
+        createContext(),
+        {
+          model: "gpt-test",
+          max_tokens: 128,
+          messages: [
+            {
+              role: "user",
+              content: [
+                {
+                  type: "document",
+                  source: {
+                    type: "base64",
+                    media_type: "application/pdf",
+                    data: "pdf-data",
+                  },
+                  title: "report.pdf",
+                },
+              ],
+            },
+          ],
+        },
+        { logger, requestId: "request-pdf", selectedModel },
+      )
+
+      expect(response.status).toBe(200)
+      expect(capturedPayload?.messages[0]).toMatchObject({
+        role: "user",
+        content: [
+          {
+            type: "file",
+            file: {
+              file_data: "data:application/pdf;base64,pdf-data",
+              filename: "report.pdf",
+            },
+          },
+        ],
+      })
+    } finally {
+      installModelsDevCatalog(modelsDevCatalogFixture)
+    }
+  },
+)
 
 test("messages Chat Completions flow adds Copilot cache control to system and latest non-system message", async () => {
   const payload: AnthropicMessagesPayload = {
@@ -1120,6 +1264,159 @@ test("messages Responses flow preserves the configured tool_search alias in non-
   })
 })
 
+test("messages Responses flow stops on invalid JSON, emits an error, and records usage", async () => {
+  const warnings: Array<Array<unknown>> = []
+  createResponses.mockImplementationOnce(() =>
+    Promise.resolve(
+      createResponsesStream([
+        {
+          event: "response.created",
+          data: JSON.stringify({
+            response: {
+              ...createResponsesResult("gpt-test"),
+              status: "in_progress",
+              usage: {
+                input_tokens: 11,
+                output_tokens: 4,
+                total_tokens: 15,
+              },
+            },
+            sequence_number: 1,
+            type: "response.created",
+          }),
+        },
+        { data: "not-json", event: "response.output_text.delta" },
+        {
+          data: JSON.stringify({
+            response: {
+              ...createResponsesResult("gpt-test"),
+              output_text: "should-not-appear",
+              usage: {
+                input_tokens: 99,
+                output_tokens: 99,
+                total_tokens: 198,
+              },
+            },
+            sequence_number: 3,
+            type: "response.completed",
+          }),
+          event: "response.completed",
+        },
+      ]) as unknown as CreateResponsesReturn,
+    ),
+  )
+
+  const payload: AnthropicMessagesPayload = {
+    max_tokens: 128,
+    messages: [{ role: "user", content: "hello" }],
+    model: "gpt-test",
+    stream: true,
+  }
+  const app = new Hono()
+  app.post("/", (c) =>
+    handleWithResponsesApi(c, payload, {
+      logger: {
+        ...logger,
+        warn: (...args: Array<unknown>) => {
+          warnings.push(args)
+        },
+      } as unknown as typeof logger,
+      requestId: "request-invalid-json",
+    }),
+  )
+
+  const response = await app.request("/", { method: "POST" })
+  expect(response.status).toBe(200)
+  const events = parseSseEvents(await response.text())
+
+  expect(events.some((event) => event.event === "message_start")).toBe(true)
+  expect(events.some((event) => event.data.includes("should-not-appear"))).toBe(
+    false,
+  )
+  expect(events.at(-1)?.event).toBe("error")
+  expect(JSON.parse(events.at(-1)?.data ?? "{}")).toEqual({
+    error: {
+      message: "Responses stream ended without completion, retry your request.",
+      type: "api_error",
+    },
+    type: "error",
+  })
+  expect(
+    warnings.some((warning) => String(warning[0]).includes("not valid JSON")),
+  ).toBe(true)
+
+  const usageEvents = await getTokenUsageEventsPage({
+    page: 1,
+    pageSize: 10,
+    period: "today",
+  })
+  expect(usageEvents.items).toHaveLength(1)
+  expect(usageEvents.items[0]).toMatchObject({
+    endpoint: "responses",
+    input_tokens: 11,
+    model: "gpt-test",
+    output_tokens: 4,
+    total_tokens: 15,
+  })
+})
+
+test("messages Responses flow skips a [DONE] sentinel and keeps translating", async () => {
+  createResponses.mockImplementationOnce(() =>
+    Promise.resolve(
+      createResponsesStream([
+        {
+          data: JSON.stringify({
+            response: createResponsesResult("gpt-test"),
+            sequence_number: 1,
+            type: "response.created",
+          }),
+          event: "response.created",
+        },
+        { data: "[DONE]" },
+        {
+          data: JSON.stringify({
+            content_index: 0,
+            delta: "kept",
+            item_id: "item-1",
+            output_index: 0,
+            sequence_number: 2,
+            type: "response.output_text.delta",
+          }),
+          event: "response.output_text.delta",
+        },
+      ]) as unknown as CreateResponsesReturn,
+    ),
+  )
+
+  const payload: AnthropicMessagesPayload = {
+    max_tokens: 128,
+    messages: [{ role: "user", content: "hello" }],
+    model: "gpt-test",
+    stream: true,
+  }
+  const app = new Hono()
+  app.post("/", (c) =>
+    handleWithResponsesApi(c, payload, {
+      logger,
+      requestId: "request-done",
+    }),
+  )
+
+  const response = await app.request("/", { method: "POST" })
+  expect(response.status).toBe(200)
+  const events = parseSseEvents(await response.text())
+  const text = events
+    .filter((event) => event.event === "content_block_delta")
+    .map((event) => event.data)
+    .join("\n")
+
+  expect(text).toContain("kept")
+  expect(events.at(-1)?.event).toBe("error")
+  expect(events.some((event) => event.data.includes("not valid JSON"))).toBe(
+    false,
+  )
+})
+
 const createModel = (
   supportedEndpoints: Array<string>,
   options: { reasoningEffort?: Array<string> } = {},
@@ -1167,6 +1464,15 @@ async function* createMessagesStream(
   for (const event of events) {
     await Promise.resolve()
     yield event
+  }
+}
+
+async function* createResponsesStream(
+  chunks: Array<{ data?: string; event?: string }>,
+): AsyncGenerator<{ data?: string; event?: string }> {
+  for (const chunk of chunks) {
+    await Promise.resolve()
+    yield chunk
   }
 }
 

@@ -55,14 +55,15 @@ if (isMcpFastPath(process.argv)) {
   const { debug } = await import("./debug")
   const { mcp } = await import("./mcp")
   const { start } = await import("./start")
+  const { provider } = await import("./provider")
 
   const main = defineCommand({
     meta: {
       name: "copilot-api",
       description:
-        "A wrapper around GitHub Copilot API to make it OpenAI compatible, making it usable for other tools.",
+        "Local multi-provider AI gateway with OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages compatibility.",
     },
-    subCommands: { auth, start, debug, mcp },
+    subCommands: { auth, start, debug, mcp, provider },
     args: cliArgs,
   })
 

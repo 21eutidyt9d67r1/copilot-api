@@ -2,6 +2,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 
 import type {
   ResponseCompletedEvent,
+  ResponseInputItem,
+  ResponseOutputItem,
   ResponsesPayload,
   ResponsesResult,
 } from "../src/services/copilot/create-responses"
@@ -10,6 +12,7 @@ import {
   prepareResponsesPayloadForGeneration,
   recordRejectedResponsesEncryptedItems,
   recordResponsesGenerationResult,
+  recoverStaleResponsesConnectionState,
   recoverStaleResponsesPreviousId,
 } from "../src/services/copilot/responses-session-state"
 
@@ -46,6 +49,11 @@ test("preserves native response state within the same generation", async () => {
         id: "cmp-current",
         type: "compaction",
       },
+      {
+        call_id: "call-native",
+        output: "Result bound to the current connection",
+        type: "function_call_output",
+      },
     ],
     model: "gpt-test",
     previous_response_id: "resp-generation-1",
@@ -60,11 +68,23 @@ test("preserves native response state within the same generation", async () => {
     "same-generation-session",
     "generation-1",
     originalPayload,
-    createCompletedEvent({
-      encrypted_content: "current-cipher",
-      id: "cmp-current",
-      type: "compaction",
-    }),
+    createCompletedEvent(
+      {
+        encrypted_content: "current-cipher",
+        id: "cmp-current",
+        type: "compaction",
+      },
+      "resp-generation-1",
+      [
+        {
+          type: "function_call",
+          call_id: "call-native",
+          id: "fc-native",
+          name: "lookup",
+          arguments: "{}",
+        },
+      ],
+    ),
   )
   const prepared = await prepareResponsesPayloadForGeneration(
     "same-generation-session",
@@ -187,6 +207,185 @@ test("materializes a previous response snapshot across gateway connections", asy
     { content: "Original request", role: "user", type: "message" },
     { content: "Continue", role: "user", type: "message" },
   ])
+})
+
+test("removes response item IDs when replaying history across connections", async () => {
+  const sessionKey = "connection-bound-item-ids"
+  const originalPayload: ResponsesPayload = {
+    input: [{ content: "Original request", role: "user", type: "message" }],
+    model: "gpt-test",
+  }
+  await prepareResponsesPayloadForGeneration(
+    sessionKey,
+    "generation-1",
+    originalPayload,
+  )
+  await recordResponsesGenerationResult(
+    sessionKey,
+    "generation-1",
+    originalPayload,
+    createCompletedEvent(
+      {
+        encrypted_content: "connection-bound-cipher",
+        id: "connection-bound-compaction",
+        type: "compaction",
+      },
+      "resp-with-connection-bound-items",
+      [
+        {
+          call_id: "call-portable",
+          id: "fc-connection-bound",
+          name: "lookup",
+          arguments: "{}",
+          type: "function_call",
+        },
+        {
+          content: [{ text: "Tool requested", type: "output_text" }],
+          id: "msg-output-connection-bound",
+          role: "assistant",
+          status: "completed",
+          type: "message",
+        },
+      ],
+    ),
+  )
+
+  const continuationPayload: ResponsesPayload = {
+    input: [
+      {
+        content: "Continue",
+        id: "msg-connection-bound",
+        role: "user",
+        type: "message",
+      } as ResponseInputItem,
+    ],
+    model: "gpt-test",
+    previous_response_id: "resp-with-connection-bound-items",
+  }
+  const prepared = await prepareResponsesPayloadForGeneration(
+    sessionKey,
+    "generation-2",
+    continuationPayload,
+  )
+
+  expect(prepared.previous_response_id).toBeUndefined()
+  expect(prepared.input).toEqual([
+    { content: "Original request", role: "user", type: "message" },
+    {
+      call_id: "call-portable",
+      name: "lookup",
+      arguments: "{}",
+      type: "function_call",
+    },
+    {
+      content: [{ text: "Tool requested", type: "output_text" }],
+      role: "assistant",
+      status: "completed",
+      type: "message",
+    },
+    { content: "Continue", role: "user", type: "message" },
+  ])
+})
+
+test("reactively removes all connection-bound state after rejection", async () => {
+  const payload: ResponsesPayload = {
+    input: [
+      {
+        encrypted_content: "stale-reasoning",
+        id: "reasoning-connection-bound",
+        summary: [{ text: "Portable summary", type: "summary_text" }],
+        type: "reasoning",
+      },
+      {
+        call_id: "call-portable",
+        id: "output-connection-bound",
+        output: "result",
+        type: "function_call_output",
+      } as ResponseInputItem,
+      { content: "Continue", role: "user", type: "message" },
+    ],
+    model: "gpt-test",
+    previous_response_id: "unknown-response",
+  }
+  const recovered = await recoverStaleResponsesConnectionState(
+    "reactive-connection-bound-items",
+    payload,
+  )
+
+  expect(recovered.previous_response_id).toBeUndefined()
+  expect(recovered.input).toMatchObject([
+    {
+      content: [{ text: "Portable summary", type: "output_text" }],
+      phase: "commentary",
+      role: "assistant",
+      type: "message",
+    },
+    {
+      role: "user",
+      type: "message",
+    },
+    { content: "Continue", role: "user", type: "message" },
+  ])
+  expect(JSON.stringify(recovered.input)).toContain("result")
+})
+
+test("preserves orphaned tool results while rebuilding connection-bound history", async () => {
+  const image = {
+    type: "input_image",
+    image_url: "data:image/png;base64,probe",
+  }
+  const matchedCall = {
+    arguments: "{}",
+    call_id: "call-matched",
+    name: "lookup",
+    type: "function_call",
+  }
+  const matchedOutput = {
+    call_id: "call-matched",
+    output: "matched result",
+    type: "function_call_output",
+  }
+  const prepared = await prepareResponsesPayloadForGeneration(
+    "orphan-reconnection",
+    "new-generation",
+    {
+      input: [
+        { content: "Continue the task", role: "user", type: "message" },
+        {
+          call_id: "call-missing-function",
+          output: "function result must survive",
+          type: "function_call_output",
+        },
+        {
+          call_id: "call-missing-custom",
+          output: [
+            { type: "input_text", text: "custom result must survive" },
+            image,
+          ],
+          type: "custom_tool_call_output",
+        },
+        matchedCall,
+        matchedOutput,
+      ],
+      model: "gpt-test",
+      previous_response_id: "unavailable-response",
+    } satisfies ResponsesPayload,
+  )
+
+  expect(prepared.previous_response_id).toBeUndefined()
+  expect(prepared.input).toContainEqual(matchedCall)
+  expect(prepared.input).toContainEqual(matchedOutput)
+  expect(
+    prepared.input.filter((item) => item.type?.endsWith("_output")),
+  ).toEqual([matchedOutput])
+  expect(JSON.stringify(prepared.input)).toContain(
+    "function result must survive",
+  )
+  expect(JSON.stringify(prepared.input)).toContain("custom result must survive")
+  expect(JSON.stringify(prepared.input)).toContain(JSON.stringify(image))
+  expect(
+    prepared.input.filter((item) => "role" in item && item.role === "user"),
+  ).toHaveLength(3)
 })
 
 test("does not duplicate history already resent by the client", async () => {
@@ -546,6 +745,7 @@ const createCompletedEvent = (
     type: "compaction"
   },
   responseId = "resp-generation-1",
+  additionalOutput: Array<ResponseOutputItem> = [],
 ): ResponseCompletedEvent => ({
   response: {
     created_at: 0,
@@ -556,7 +756,7 @@ const createCompletedEvent = (
     metadata: null,
     model: "gpt-test",
     object: "response",
-    output: [compaction],
+    output: [compaction, ...additionalOutput],
     output_text: "",
     parallel_tool_calls: false,
     status: "completed",
