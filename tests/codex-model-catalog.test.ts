@@ -164,6 +164,57 @@ describe("Codex model catalog", () => {
       ),
     ).toEqual(["small"])
   })
+  test.each([false, true])(
+    "keeps distinct new models ahead of redundant aliases unless explicitly selected (%s)",
+    (explicitAlias) => {
+      const models = [
+        model("gpt-6.1-sol"),
+        model("codex/gpt-6.1-sol"),
+        model("gpt-6.2-astra"),
+        model("gpt-6.2-sol"),
+      ]
+      for (const item of models)
+        item.model_messages.instructions_template = "x".repeat(300_000)
+      const body = serialize(
+        { models },
+        {
+          explicitSlugs: new Set(explicitAlias ? ["codex/gpt-6.1-sol"] : []),
+        },
+      )!
+      expect(parse(body).models.map((item) => item.slug)).toEqual(
+        explicitAlias ?
+          ["gpt-6.1-sol", "codex/gpt-6.1-sol", "gpt-6.2-astra"]
+        : ["gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"],
+      )
+      expect(Buffer.byteLength(body)).toBeLessThanOrEqual(
+        CODEX_MODEL_CATALOG_MAX_BYTES,
+      )
+    },
+  )
+  test("does not demote provider models without an unprefixed counterpart", () => {
+    const models = [
+      model("gpt-6.1-sol"),
+      model("codex/gpt-6.1-sol"),
+      model("other/unique-model"),
+      model("gpt-6.2-sol"),
+    ]
+    for (const item of models)
+      item.model_messages.instructions_template = "x".repeat(300_000)
+    expect(
+      parse(serialize({ models })).models.map((item) => item.slug),
+    ).toEqual(["gpt-6.1-sol", "other/unique-model", "gpt-6.2-sol"])
+  })
+  test("retains aliases and original order when the whole catalog fits", () => {
+    const models = [
+      model("gpt-6.1-sol"),
+      model("codex/gpt-6.1-sol"),
+      model("gpt-6.2-astra"),
+      model("gpt-6.2-sol"),
+    ]
+    expect(
+      parse(serialize({ models })).models.map((item) => item.slug),
+    ).toEqual(models.map((item) => item.slug))
+  })
   test("accounts for envelope metadata and rejects metadata alone above the budget", () => {
     expect(
       serialize({

@@ -12,6 +12,12 @@ import type { PooledWebSocketTerminalDisposition } from "~/services/responses-we
 export const encodePoolKeyPart = (value: string): string =>
   encodeURIComponent(value)
 
+export const isStaleResponsesPreviousIdMessage = (message: string): boolean =>
+  message.includes(
+    "previous_response_id is not the most recent response in this session",
+  )
+  || message.includes("previous_response_id does not belong to this connection")
+
 export const getErrorMessage = (error: unknown): string => {
   if (error instanceof Error && error.message) {
     return error.message

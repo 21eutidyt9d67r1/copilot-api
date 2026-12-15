@@ -630,6 +630,29 @@ describe("Alpha search Responses adapter", () => {
     expect(createResponsesMock).toHaveBeenCalledTimes(1)
   })
 
+  test("falls back to Copilot when Codex priority resolution throws", async () => {
+    alphaSearchRouteDependencies.resolveProviderConfig = (provider) => {
+      if (provider === "codex") {
+        return Promise.reject(
+          new Error(
+            'Codex token refresh failed (401): {"error":{"code":"invalid_refresh_token"}}',
+          ),
+        )
+      }
+      return resolveTestProviderConfig(provider)
+    }
+    const response = await createApp().request("/alpha/search", {
+      method: "POST",
+      body: JSON.stringify(
+        createFallbackPayload({ search_query: [{ q: "copilot fallback" }] }),
+      ),
+    })
+
+    expect(response.status).toBe(200)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(createResponsesMock).toHaveBeenCalledTimes(1)
+  })
+
   test("uses Copilot for unqualified models when Codex priority is disabled", async () => {
     alphaSearchCodexPriorityEnabled = false
     const response = await createApp().request("/alpha/search", {

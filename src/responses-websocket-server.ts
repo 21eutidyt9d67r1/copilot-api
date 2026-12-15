@@ -1,7 +1,21 @@
 import type { Hono } from "hono"
-import type { ResponsesPayload } from "~/lib/types/responses"
+import { Worker as NodeWorker } from "node:worker_threads"
+import type {
+  ResponsesPayload,
+  ResponseStreamEvent,
+} from "~/lib/types/responses"
+import type {
+  PreparedResponsesWebSocketRequest,
+  ResponsesWebSocketHistory,
+} from "~/lib/responses-websocket-history"
 
 import { registerProcessCleanup } from "~/lib/process-cleanup"
+import { createHandlerLogger } from "~/lib/logger"
+import {
+  MAX_RESPONSES_HISTORY_BYTES,
+  restoreResponsesWebSocketInput,
+  serializeResponsesWebSocketRequest,
+} from "~/lib/responses-websocket-history"
 import { limitResponsesWebSocketPayload } from "~/services/copilot/responses-payload-limit"
 
 export interface ResponsesWebSocketData {
@@ -32,16 +46,24 @@ type ResponsesWebSocketPayload =
   | ResponsesWebSocketCreatePayload
   | ResponsesWebSocketCancelPayload
 
-interface PreparedResponsesWebSocketRequest {
-  body?: string
-  estimatedPromptTokens?: number
-  type: ResponsesWebSocketPayload["type"]
-}
-
 const RESPONSES_PAYLOAD_WORKER_THRESHOLD_BYTES = 1024 * 1024
 const MAX_CONCURRENT_RESPONSES_PAYLOAD_WORKERS = 4
+const connectionHistories = new WeakMap<
+  ResponsesWebSocketData,
+  ResponsesWebSocketHistory
+>()
+const historyLogger = createHandlerLogger("responses-websocket-history")
 const payloadWorkerWaiters: Array<() => void> = []
-const idlePayloadWorkers: Array<Worker> = []
+interface PayloadWorker {
+  onmessage: ((event: MessageEvent<unknown>) => void) | null
+  onerror: ((event: ErrorEvent) => void) | null
+  postMessage(message: unknown): void
+  ref(): void
+  unref(): void
+  terminate(): unknown
+}
+
+const idlePayloadWorkers: Array<PayloadWorker> = []
 let activePayloadWorkers = 0
 
 export const closeResponsesPayloadWorkers = (): void => {
@@ -64,55 +86,173 @@ export const handleResponsesWebSocketMessage = async (
   const stopKeepAlive = startResponsesWebSocketKeepAlive(socket)
 
   try {
-    const prepared = await prepareResponsesWebSocketRequest(
+    const history = connectionHistories.get(socketData)
+    let prepared = await prepareResponsesWebSocketRequest(
       message,
       abortController.signal,
+      history?.requiresFullInput ? history : undefined,
     )
     if (prepared.type === "response.cancel") {
       return
     }
-    if (!prepared.body) {
-      throw new Error("Responses create request returned no body")
-    }
+    const canReplay = (code: unknown): boolean =>
+      code === "previous_response_not_found"
+      && !prepared.historyApplied
+      && history !== undefined
+      && history.model === prepared.model
+      && history.responseId === prepared.previousResponseId
+      && !abortController.signal.aborted
 
-    const response = await app.fetch(
-      new Request("http://localhost/v1/responses", {
-        method: "POST",
-        headers: {
-          ...socketData.headers,
-          "content-length": String(Buffer.byteLength(prepared.body)),
-          "content-type": "application/json",
-          ...(prepared.estimatedPromptTokens === undefined ?
-            {}
-          : {
-              "x-gateway-estimated-prompt-tokens": String(
-                prepared.estimatedPromptTokens,
-              ),
-            }),
-        },
-        body: prepared.body,
-        signal: abortController.signal,
-      }),
-    )
-
-    if (!response.ok) {
-      throw new Error(
-        `Responses request failed with ${response.status}: ${await response.text()}`,
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!prepared.body) {
+        throw new Error("Responses create request returned no body")
+      }
+      const response = await app.fetch(
+        new Request("http://localhost/v1/responses", {
+          method: "POST",
+          headers: {
+            ...socketData.headers,
+            "content-length": String(Buffer.byteLength(prepared.body)),
+            "content-type": "application/json",
+            ...(prepared.estimatedPromptTokens === undefined ?
+              {}
+            : {
+                "x-gateway-estimated-prompt-tokens": String(
+                  prepared.estimatedPromptTokens,
+                ),
+              }),
+          },
+          body: prepared.body,
+          signal: abortController.signal,
+        }),
       )
-    }
+      if (abortController.signal.aborted) return
 
-    if (!response.body) {
-      throw new Error("Responses request returned no stream")
-    }
-
-    for await (const data of readSseData(response.body)) {
-      if (data !== "[DONE]") {
-        const errorMessage = getResponsesStreamErrorMessage(data)
-        socket.send(data)
-        if (errorMessage) {
+      if (!response.ok) {
+        const body = await response.text()
+        if (abortController.signal.aborted) return
+        const errorEvent = parseResponsesHttpError(body, response.status)
+        if (errorEvent) {
+          if (attempt === 0 && canReplay(errorEvent.code)) {
+            prepared = await prepareResponsesWebSocketRequest(
+              message,
+              abortController.signal,
+              history,
+            )
+            historyLogger.info(
+              "Replaying continuation from connection history",
+              {
+                model: prepared.model,
+                status: response.status,
+              },
+            )
+            continue
+          }
+          socket.send(JSON.stringify(errorEvent))
           return
         }
+        throw new Error(
+          `Responses request failed with ${response.status}: ${body}`,
+        )
       }
+
+      if (!response.body) {
+        throw new Error("Responses request returned no stream")
+      }
+
+      const outputItems = new Map<number, string>()
+      let outputBytes = 0
+      let cacheable = true
+      let responseId: string | undefined
+      let forwardedEvent = false
+      let replayStream = false
+      let streamFinished = false
+      try {
+        for await (const data of readSseData(response.body)) {
+          if (abortController.signal.aborted) return
+          if (data !== "[DONE]") {
+            const event = parseResponsesStreamEvent(data)
+            const errorMessage = getParsedResponsesStreamErrorMessage(event)
+            if (
+              !forwardedEvent
+              && attempt === 0
+              && event?.type === "error"
+              && canReplay(event.error?.code ?? event.code)
+            ) {
+              replayStream = true
+              break
+            }
+            if (event?.type === "response.created") {
+              responseId ||= event.response?.id
+            }
+            if (event?.type === "response.output_item.done" && cacheable) {
+              const item = JSON.stringify(event.item)
+              if (item) {
+                outputBytes -= Buffer.byteLength(
+                  outputItems.get(event.output_index) ?? "",
+                )
+                outputBytes += Buffer.byteLength(item)
+                cacheable = outputBytes <= MAX_RESPONSES_HISTORY_BYTES
+                if (cacheable) outputItems.set(event.output_index, item)
+                else outputItems.clear()
+              }
+            }
+            if (event?.type === "response.completed") {
+              const outputJson =
+                event.response?.output?.length ?
+                  JSON.stringify(event.response.output)
+                : `[${[...outputItems.entries()]
+                    .sort(([a], [b]) => a - b)
+                    .map(([, item]) => item)
+                    .join(",")}]`
+              if (cacheable) {
+                saveResponsesWebSocketHistory(
+                  socketData,
+                  prepared,
+                  history,
+                  responseId || event.response?.id,
+                  outputJson,
+                )
+              } else {
+                connectionHistories.delete(socketData)
+                historyLogger.warn(
+                  "Response exceeds connection history budget",
+                  {
+                    model: prepared.model,
+                    outputBytes,
+                  },
+                )
+              }
+            }
+            if (
+              errorMessage
+              || event?.type === "response.failed"
+              || event?.type === "response.incomplete"
+            ) {
+              connectionHistories.delete(socketData)
+            }
+            socket.send(data)
+            forwardedEvent = true
+          }
+        }
+        streamFinished = !replayStream
+      } finally {
+        if (!streamFinished) {
+          await response.body.cancel().catch(() => {})
+        }
+      }
+      if (replayStream) {
+        prepared = await prepareResponsesWebSocketRequest(
+          message,
+          abortController.signal,
+          history,
+        )
+        historyLogger.info("Replaying stream from connection history", {
+          model: prepared.model,
+        })
+        continue
+      }
+      return
     }
   } catch (error) {
     if (!abortController.signal.aborted) {
@@ -129,39 +269,49 @@ export const handleResponsesWebSocketMessage = async (
 export const prepareResponsesWebSocketRequest = async (
   message: string | ArrayBuffer | Uint8Array,
   signal?: AbortSignal,
+  history?: ResponsesWebSocketHistory,
 ): Promise<PreparedResponsesWebSocketRequest> => {
   const text =
     typeof message === "string" ? message : new TextDecoder().decode(message)
-  if (Buffer.byteLength(text) >= RESPONSES_PAYLOAD_WORKER_THRESHOLD_BYTES) {
-    return await prepareLargeResponsesWebSocketRequest(text, signal)
+  if (
+    Buffer.byteLength(text) + (history?.inputBytes ?? 0)
+    >= RESPONSES_PAYLOAD_WORKER_THRESHOLD_BYTES
+  ) {
+    return await prepareLargeResponsesWebSocketRequest(text, signal, history)
   }
 
-  return prepareResponsesWebSocketRequestSynchronously(text)
+  return prepareResponsesWebSocketRequestSynchronously(text, history)
 }
 
 const prepareResponsesWebSocketRequestSynchronously = (
   text: string,
+  history?: ResponsesWebSocketHistory,
 ): PreparedResponsesWebSocketRequest => {
   const payload = parseResponsesWebSocketPayload(text)
   if (payload.type === "response.cancel") {
     return { type: payload.type }
   }
 
-  const requestPayload = limitResponsesWebSocketPayload({
-    ...Object.fromEntries(
-      Object.entries(payload).filter(([key]) => key !== "type"),
-    ),
-  } as ResponsesPayload)
+  const restored = restoreResponsesWebSocketInput(
+    {
+      ...Object.fromEntries(
+        Object.entries(payload).filter(([key]) => key !== "type"),
+      ),
+    } as ResponsesPayload,
+    history,
+  )
+  const requestPayload = limitResponsesWebSocketPayload(restored.payload)
   requestPayload.stream = true
-  return {
-    body: JSON.stringify(requestPayload),
-    type: payload.type,
-  }
+  return serializeResponsesWebSocketRequest(
+    requestPayload,
+    restored.historyApplied,
+  )
 }
 
 const prepareLargeResponsesWebSocketRequest = async (
   text: string,
   signal?: AbortSignal,
+  history?: ResponsesWebSocketHistory,
 ): Promise<PreparedResponsesWebSocketRequest> => {
   const releaseWorkerSlot = await acquirePayloadWorkerSlot(signal)
   if (signal?.aborted) {
@@ -172,11 +322,12 @@ const prepareLargeResponsesWebSocketRequest = async (
     import.meta.url.endsWith(".ts") ?
       new URL("./responses-payload-worker.ts", import.meta.url)
     : new URL("./responses-payload-worker.js", import.meta.url)
-  let worker: Worker | undefined
+  let worker: PayloadWorker | undefined
   let reusable = false
   let onAbort: (() => void) | undefined
   try {
-    const activeWorker = idlePayloadWorkers.pop() ?? new Worker(workerUrl)
+    const activeWorker =
+      idlePayloadWorkers.pop() ?? createPayloadWorker(workerUrl)
     worker = activeWorker
     activeWorker.ref()
     return await new Promise<PreparedResponsesWebSocketRequest>(
@@ -189,6 +340,10 @@ const prepareLargeResponsesWebSocketRequest = async (
             body?: unknown
             error?: unknown
             estimatedPromptTokens?: unknown
+            inputJson?: unknown
+            model?: unknown
+            previousResponseId?: unknown
+            historyApplied?: unknown
             type?: unknown
           }
           if (typeof result.error === "string") {
@@ -209,6 +364,16 @@ const prepareLargeResponsesWebSocketRequest = async (
               { estimatedPromptTokens: result.estimatedPromptTokens }
             : {}),
             type: result.type,
+            ...(typeof result.inputJson === "string" ?
+              { inputJson: result.inputJson }
+            : {}),
+            ...(typeof result.model === "string" ?
+              { model: result.model }
+            : {}),
+            ...(typeof result.previousResponseId === "string" ?
+              { previousResponseId: result.previousResponseId }
+            : {}),
+            historyApplied: result.historyApplied === true,
           })
         }
         activeWorker.onerror = (event) => {
@@ -219,7 +384,7 @@ const prepareLargeResponsesWebSocketRequest = async (
           onAbort()
           return
         }
-        activeWorker.postMessage(text)
+        activeWorker.postMessage({ text, history })
       },
     )
   } finally {
@@ -238,6 +403,30 @@ const prepareLargeResponsesWebSocketRequest = async (
     }
     releaseWorkerSlot()
   }
+}
+
+function createPayloadWorker(url: URL): PayloadWorker {
+  if (typeof Bun !== "undefined") return new Worker(url)
+  const nodeWorker = new NodeWorker(url)
+  const worker: PayloadWorker = {
+    onmessage: null,
+    onerror: null,
+    postMessage: (message) => nodeWorker.postMessage(message),
+    ref: () => {
+      nodeWorker.ref()
+    },
+    unref: () => {
+      nodeWorker.unref()
+    },
+    terminate: () => nodeWorker.terminate(),
+  }
+  nodeWorker.on("message", (data: unknown) => {
+    worker.onmessage?.({ data } as MessageEvent<unknown>)
+  })
+  nodeWorker.on("error", (error) => {
+    worker.onerror?.({ message: error.message } as ErrorEvent)
+  })
+  return worker
 }
 
 const acquirePayloadWorkerSlot = async (
@@ -306,29 +495,119 @@ export const startResponsesWebSocketKeepAlive = (
 export const closeResponsesWebSocket = (socket: ResponsesWebSocket): void => {
   socket.data.activeRequest?.abort()
   socket.data.activeRequest = undefined
+  connectionHistories.delete(socket.data)
 }
 
-export const getResponsesStreamErrorMessage = (data: string): string | null => {
-  try {
-    const event = JSON.parse(data) as {
-      type?: unknown
-      message?: unknown
-      error?: { message?: unknown }
-    }
-    if (event.type !== "error") {
-      return null
-    }
+const saveResponsesWebSocketHistory = (
+  socketData: ResponsesWebSocketData,
+  request: PreparedResponsesWebSocketRequest,
+  previous: ResponsesWebSocketHistory | undefined,
+  responseId: string | undefined,
+  outputJson: string,
+): void => {
+  const prefix =
+    (
+      request.previousResponseId
+      && previous?.responseId === request.previousResponseId
+      && previous.model === request.model
+    ) ?
+      previous
+    : undefined
+  if (
+    !request.model
+    || !request.inputJson
+    || !responseId
+    || (request.previousResponseId && !prefix)
+  ) {
+    connectionHistories.delete(socketData)
+    return
+  }
+  const inputBytes =
+    (prefix?.inputBytes ?? 0)
+    + Buffer.byteLength(request.inputJson)
+    + Buffer.byteLength(outputJson)
+  if (inputBytes > MAX_RESPONSES_HISTORY_BYTES) {
+    connectionHistories.delete(socketData)
+    historyLogger.warn("Conversation exceeds connection history budget", {
+      model: request.model,
+      inputBytes,
+    })
+    return
+  }
+  connectionHistories.set(socketData, {
+    inputJson: [...(prefix?.inputJson ?? []), request.inputJson, outputJson],
+    inputBytes,
+    model: request.model,
+    responseId,
+    requiresFullInput:
+      request.historyApplied === true
+      || (previous?.model === request.model && previous.requiresFullInput),
+  })
+}
 
-    if (typeof event.error?.message === "string") {
-      return event.error.message
-    }
-    if (typeof event.message === "string") {
-      return event.message
-    }
-    return "Unknown upstream error"
-  } catch {
+const parseResponsesStreamEvent = (
+  data: string,
+): ResponseStreamEvent | undefined => {
+  try {
+    return (JSON.parse(data) ?? undefined) as ResponseStreamEvent | undefined
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined
+    throw error
+  }
+}
+
+const getParsedResponsesStreamErrorMessage = (
+  event: ResponseStreamEvent | undefined,
+): string | null => {
+  if (event?.type !== "error") {
     return null
   }
+  if (typeof event.error?.message === "string") return event.error.message
+  if (typeof event.message === "string") return event.message
+  return "Unknown upstream error"
+}
+
+export const getResponsesStreamErrorMessage = (data: string): string | null =>
+  getParsedResponsesStreamErrorMessage(parseResponsesStreamEvent(data))
+
+function parseResponsesHttpError(
+  body: string,
+  status: number,
+): Record<string, unknown> | null {
+  let payload: unknown
+  try {
+    payload = JSON.parse(body)
+  } catch (error) {
+    if (error instanceof SyntaxError) return null
+    throw error
+  }
+  if (
+    typeof payload !== "object"
+    || payload === null
+    || !("error" in payload)
+  ) {
+    return null
+  }
+  const error = payload.error
+  if (
+    typeof error !== "object"
+    || error === null
+    || !("message" in error)
+    || typeof error.message !== "string"
+  ) {
+    return null
+  }
+  if (
+    "code" in error
+    && error.code === "unsupported_value"
+    && "param" in error
+    && error.param === "previous_response_id"
+    && error.message === "previous_response_id is not supported"
+  ) {
+    const replayError = { ...error, code: "previous_response_not_found" }
+    return { ...replayError, type: "error", status, error: replayError }
+  }
+  return { ...error, type: "error", status, error }
 }
 
 export const parseResponsesWebSocketPayload = (

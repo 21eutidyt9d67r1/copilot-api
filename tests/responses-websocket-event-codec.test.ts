@@ -72,6 +72,45 @@ test("Copilot websocket errors retain top-level code and message", () => {
   expect(getResponsesStreamTerminalDisposition(chunk)).toBe("discard")
 })
 
+test.each(["nested", "flat"])(
+  "Copilot translates a stale explicit response ID into a client replay signal (%s)",
+  (format) => {
+    const error = {
+      code: "bad_request",
+      message:
+        "previous_response_id is not the most recent response in this session; starting a new conversation invalidates prior response IDs",
+    }
+    const raw = JSON.stringify({
+      type: "error",
+      ...(format === "nested" ? { error } : error),
+    })
+    const chunk = createResponsesWebSocketStreamChunk(raw)
+    expect(readResponsesStreamEvent(chunk)).toMatchObject({
+      type: "error",
+      code: "previous_response_not_found",
+      message: error.message,
+      error: { code: "previous_response_not_found", message: error.message },
+    })
+    expect(JSON.parse(chunk.data ?? "") as unknown).toEqual(
+      readResponsesStreamEvent(chunk),
+    )
+    expect(getResponsesStreamTerminalDisposition(chunk)).toBe("discard")
+  },
+)
+
+test("Copilot does not misclassify unrelated bad requests as missing history", () => {
+  const chunk = createResponsesWebSocketStreamChunk(
+    JSON.stringify({
+      type: "error",
+      error: { code: "bad_request", message: "Unsupported parameter: top_p" },
+    }),
+  )
+  expect(readResponsesStreamEvent(chunk)).toMatchObject({
+    code: "bad_request",
+    error: { code: "bad_request" },
+  })
+})
+
 test("terminal disposition uses decoded event metadata and retains raw fallback", () => {
   expect(
     getResponsesStreamTerminalDisposition({

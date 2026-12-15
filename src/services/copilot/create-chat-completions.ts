@@ -25,6 +25,7 @@ export const createChatCompletions = async (
   payload: ChatCompletionsPayload,
   options: {
     clientSignal?: AbortSignal
+    upstreamAbortSignal?: AbortSignal
     subagentMarker?: SubagentMarker | null
     requestId: string
     sessionId?: string
@@ -76,6 +77,7 @@ export const createChatCompletions = async (
       body: JSON.stringify(payload),
     },
     {
+      abortSignal: options.upstreamAbortSignal,
       clientSignal: options.clientSignal,
       headersTimeoutMs: transportConfig.headersTimeoutMs,
       streamInactivityTimeoutMs: transportConfig.streamInactivityTimeoutMs,

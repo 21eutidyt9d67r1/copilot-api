@@ -945,6 +945,85 @@ describe("responses handler token usage", () => {
     expect(handleMessages).toHaveBeenCalledTimes(1)
   })
 
+  test.each([false, true])(
+    "requests full-history replay for Messages continuation (stream=%s)",
+    async (stream) => {
+      const handleMessages = mock(
+        (_context: Context, _payload: AnthropicMessagesPayload) =>
+          Promise.resolve(
+            createMessagesResponse([{ type: "text", text: "done" }]),
+          ),
+      )
+      responsesMessagesDependencies.handleCompletionPayload = handleMessages
+      const app = createApp()
+      const headers = {
+        "content-type": "application/json",
+        "user-agent": "codex-cli/1.0.0",
+      }
+      const response = await app.request("/v1/responses", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "gemini-4-carbon",
+          previous_response_id: "resp-gemini-tool",
+          input: [
+            {
+              type: "custom_tool_call_output",
+              call_id: "call-exec",
+              output: "Already executed; preserve this result",
+            },
+          ],
+          stream,
+        }),
+      })
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({
+        error: {
+          code: "previous_response_not_found",
+          param: "previous_response_id",
+          type: "invalid_request_error",
+        },
+      })
+      expect(handleMessages).not.toHaveBeenCalled()
+      expect(createResponses).not.toHaveBeenCalled()
+
+      const replay = await app.request("/v1/responses", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "gemini-4-carbon",
+          input: [
+            { type: "message", role: "user", content: "Continue the task" },
+            {
+              type: "custom_tool_call",
+              call_id: "call-exec",
+              name: "exec",
+              input: "synthetic probe",
+            },
+            {
+              type: "custom_tool_call_output",
+              call_id: "call-exec",
+              output: "Already executed; preserve this result",
+            },
+          ],
+          stream,
+        }),
+      })
+      expect(replay.status).toBe(200)
+      expect(await replay.text()).toContain("done")
+      expect(handleMessages).toHaveBeenCalledTimes(1)
+      expect(
+        getMessageBlocks(handleMessages.mock.calls[0]?.[1]).find(
+          (block) => block.type === "tool_result",
+        ),
+      ).toMatchObject({
+        type: "tool_result",
+        tool_use_id: "call-exec",
+        content: "Already executed; preserve this result",
+      })
+    },
+  )
+
   test("routes non-gpt models with native Responses support through the Messages adapter for Codex clients", async () => {
     state.models = {
       object: "list",
@@ -1252,6 +1331,41 @@ describe("responses handler token usage", () => {
     expect(response.status).toBe(200)
     expect(createResponses).toHaveBeenCalledTimes(1)
     expect(createResponses.mock.calls[0][1]?.transport).toBe("http")
+  })
+
+  test("forwards protected content above the soft history target instead of returning 500", async () => {
+    createResponses.mockImplementation((payload) =>
+      Promise.resolve(createResponsesResult(payload.model)),
+    )
+    const currentMessage = "x".repeat(1_056_000)
+    const app = createApp()
+    const response = await app.request("/v1/responses", {
+      body: JSON.stringify({
+        model: "gpt-test",
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: "old history".repeat(100),
+          },
+          {
+            type: "message",
+            role: "developer",
+            content: "keep instructions",
+          },
+          { type: "message", role: "user", content: currentMessage },
+        ],
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses).toHaveBeenCalledTimes(1)
+    const forwarded = JSON.stringify(createResponses.mock.calls[0][0].input)
+    expect(forwarded).not.toContain("old history")
+    expect(forwarded).toContain("keep instructions")
+    expect(forwarded).toContain(currentMessage)
   })
 
   const reasoningEffortCases: Array<

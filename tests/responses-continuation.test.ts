@@ -103,6 +103,65 @@ test("uses current agent affinity independently of the shared root", () => {
   )
 })
 
+test.each(["completed", "interrupted"])(
+  "maps the latest client-visible response ID to its upstream ID (%s)",
+  (mode) => {
+    const connection = new Connection()
+    const attempt = prepareResponsesContinuation(payload(), connection, false)
+    attempt.observe({
+      type: "response.created",
+      response: { id: "client-response" },
+    } as ResponseStreamEvent)
+    attempt.observe(
+      mode === "completed" ?
+        complete("upstream-response", [text])
+      : interrupted("upstream-response", [text]),
+    )
+    attempt.finish()
+
+    const delta = {
+      ...payload([user]),
+      previous_response_id: "client-response",
+    }
+    const next = prepareResponsesContinuation(delta, connection, false)
+    expect(next.payload).toMatchObject({
+      previous_response_id: "upstream-response",
+      input: [user],
+    })
+    expect(next.usedPrevious).toBe(false)
+    expect(delta.previous_response_id).toBe("client-response")
+  },
+)
+
+test("never maps a client ID to another response or connection", () => {
+  const connection = new Connection()
+  for (const id of ["first", "latest"]) {
+    const attempt = prepareResponsesContinuation(payload(), connection, false)
+    attempt.observe({
+      type: "response.created",
+      response: { id: `client-${id}` },
+    } as ResponseStreamEvent)
+    attempt.observe(complete(`upstream-${id}`, [text]))
+    attempt.finish()
+  }
+  const old = {
+    ...payload([user]),
+    previous_response_id: "client-first",
+  }
+  expect(prepareResponsesContinuation(old, connection, false).payload).toBe(old)
+  const latest = {
+    ...payload([user]),
+    previous_response_id: "client-latest",
+  }
+  expect(
+    prepareResponsesContinuation(latest, new Connection(), false).payload,
+  ).toBe(latest)
+  connection.close()
+  expect(prepareResponsesContinuation(latest, connection, false).payload).toBe(
+    latest,
+  )
+})
+
 test.each([
   output,
   {
@@ -206,7 +265,7 @@ test("retains the latest completed tool turn across an unfinished request", () =
   resent.finish()
 })
 
-test("cancelling after completion leaves the previous checkpoint committed", () => {
+test("cancelling after completion cannot restore the previous response ID", () => {
   const connection = seed()
   const full = payload([user, output, result])
   const controller = new AbortController()
@@ -221,11 +280,52 @@ test("cancelling after completion leaves the previous checkpoint committed", () 
   next.finish()
 
   const resent = prepareResponsesContinuation(full, connection, false)
-  expect(resent.payload).toMatchObject({
-    previous_response_id: "resp-1",
-    input: [result],
-  })
+  expect(resent.usedPrevious).toBe(false)
+  expect(resent.payload).toBe(full)
 })
+
+test.each([
+  { items: [] },
+  { items: [text] },
+  { items: null },
+  { items: [output, { type: "future_server_item" }] },
+])(
+  "invalidates the old ID when a completed response has no usable anchor (%j)",
+  ({ items }) => {
+    const connection = seed()
+    const full = payload([user, output, result])
+    const attempt = prepareResponsesContinuation(full, connection, false)
+    expect(attempt.usedPrevious).toBe(true)
+    attempt.observe(complete("resp-2", items))
+    attempt.finish()
+
+    const next = prepareResponsesContinuation(full, connection, false)
+    expect(next.usedPrevious).toBe(false)
+    expect(next.payload).toBe(full)
+  },
+)
+
+test.each([
+  { input: "new conversation" },
+  { previous_response_id: "client-response" },
+])(
+  "invalidates the old ID after a completed non-checkpointable request (%j)",
+  (overrides) => {
+    const connection = seed()
+    const full = payload([user, output, result])
+    const attempt = prepareResponsesContinuation(
+      { ...full, ...overrides },
+      connection,
+      false,
+    )
+    attempt.observe(complete("resp-2"))
+    attempt.finish()
+
+    const next = prepareResponsesContinuation(full, connection, false)
+    expect(next.usedPrevious).toBe(false)
+    expect(next.payload).toBe(full)
+  },
+)
 
 test.each([
   { ...thinking, encrypted_content: "interrupted-cipher" },

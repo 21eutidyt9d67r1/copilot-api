@@ -12,6 +12,7 @@ import type {
   ChatCompletionResponse,
   ChatCompletionsPayload,
 } from "~/lib/types/chat-completions"
+import type { createChatCompletions as createCopilotChatCompletions } from "~/services/copilot/create-chat-completions"
 import type {
   createMessages as createCopilotMessages,
   CreateMessagesReturn,
@@ -40,7 +41,10 @@ let capturedResponsesOptions: {
 let responsesApiWebSocketEnabled = true
 
 const createChatCompletions = mock(
-  (payload: ChatCompletionsPayload): Promise<ChatCompletionResponse> => {
+  (
+    payload: ChatCompletionsPayload,
+    _options?: Parameters<typeof createCopilotChatCompletions>[1],
+  ): ReturnType<typeof createCopilotChatCompletions> => {
     capturedPayload = payload
     return Promise.resolve({
       id: "chatcmpl-test",
@@ -58,7 +62,7 @@ const createChatCompletions = mock(
           finish_reason: "stop",
         },
       ],
-    })
+    } as ChatCompletionResponse)
   },
 )
 const createMessages = mock(
@@ -1415,6 +1419,80 @@ test("messages Responses flow skips a [DONE] sentinel and keeps translating", as
   expect(events.some((event) => event.data.includes("not valid JSON"))).toBe(
     false,
   )
+})
+
+test("chat completions flow forwards upstreamAbortSignal and exits quietly when aborted", async () => {
+  const abortController = new AbortController()
+  let forwardedSignal: AbortSignal | undefined
+  createChatCompletions.mockImplementationOnce((_payload, options) => {
+    forwardedSignal = options?.upstreamAbortSignal
+    async function* stalledStream() {
+      await Promise.resolve()
+      abortController.abort(new Error("progress timeout"))
+      throw new Error("progress timeout")
+      yield { data: "[DONE]" }
+    }
+    return Promise.resolve(
+      stalledStream() as unknown as Awaited<
+        ReturnType<typeof createCopilotChatCompletions>
+      >,
+    )
+  })
+
+  const payload: AnthropicMessagesPayload = {
+    max_tokens: 128,
+    messages: [{ role: "user", content: "hello" }],
+    model: "gemini-4-neon",
+    stream: true,
+  }
+  const app = new Hono()
+  app.post("/", (c) =>
+    handleWithChatCompletions(c, payload, {
+      logger,
+      requestId: "request-abort-chat",
+      upstreamAbortSignal: abortController.signal,
+    }),
+  )
+
+  const response = await app.request("/", { method: "POST" })
+  expect(response.status).toBe(200)
+  expect(forwardedSignal).toBe(abortController.signal)
+  expect(parseSseEvents(await response.text())).toEqual([])
+})
+
+test("messages API flow forwards upstreamAbortSignal and exits quietly when aborted", async () => {
+  const abortController = new AbortController()
+  let forwardedSignal: AbortSignal | undefined
+  createMessages.mockImplementationOnce((_payload, _beta, options) => {
+    forwardedSignal = options.upstreamAbortSignal
+    async function* stalledStream() {
+      await Promise.resolve()
+      abortController.abort(new Error("progress timeout"))
+      throw new Error("progress timeout")
+      yield { data: "[DONE]", event: "message_stop" }
+    }
+    return Promise.resolve(stalledStream() as unknown as CreateMessagesReturn)
+  })
+
+  const payload: AnthropicMessagesPayload = {
+    max_tokens: 128,
+    messages: [{ role: "user", content: "hello" }],
+    model: "claude-sonnet-4.6",
+    stream: true,
+  }
+  const app = new Hono()
+  app.post("/", (c) =>
+    handleWithMessagesApi(c, payload, {
+      logger,
+      requestId: "request-abort-messages",
+      upstreamAbortSignal: abortController.signal,
+    }),
+  )
+
+  const response = await app.request("/", { method: "POST" })
+  expect(response.status).toBe(200)
+  expect(forwardedSignal).toBe(abortController.signal)
+  expect(parseSseEvents(await response.text())).toEqual([])
 })
 
 const createModel = (

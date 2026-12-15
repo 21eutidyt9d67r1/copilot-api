@@ -103,10 +103,12 @@ interface ResponsesFlowOptions extends FlowBaseOptions {
 interface MessagesFlowOptions extends FlowBaseOptions {
   anthropicBetaHeader?: string
   selectedModel?: Model
+  upstreamAbortSignal?: AbortSignal
 }
 
 interface ChatCompletionsFlowOptions extends FlowBaseOptions {
   selectedModel?: Model
+  upstreamAbortSignal?: AbortSignal
 }
 
 export const handleWithChatCompletions = async (
@@ -121,6 +123,7 @@ export const handleWithChatCompletions = async (
     requestId,
     sessionId,
     compactType,
+    upstreamAbortSignal,
   } = options
   const openAIPayload = translateToOpenAI(anthropicPayload, {
     supportPdf: getProviderModelPdfSupport(
@@ -147,6 +150,7 @@ export const handleWithChatCompletions = async (
     openAIPayload,
     {
       clientSignal: c.req?.raw?.signal,
+      ...(upstreamAbortSignal ? { upstreamAbortSignal } : {}),
       subagentMarker,
       requestId,
       sessionId,
@@ -212,7 +216,14 @@ export const handleWithChatCompletions = async (
         }
       }
     } catch (error) {
-      logger.warn("Chat completions stream interrupted:", error)
+      if (!upstreamAbortSignal?.aborted) {
+        logger.warn("Chat completions stream interrupted:", error)
+      }
+    }
+
+    if (upstreamAbortSignal?.aborted) {
+      recordUsage(usage)
+      return
     }
 
     for (const event of flushPendingAnthropicStreamEvents(streamState)) {
@@ -397,6 +408,7 @@ export const handleWithMessagesApi = async (
     requestId,
     sessionId,
     compactType,
+    upstreamAbortSignal,
   } = options
 
   prepareMessagesApiPayload(anthropicPayload, selectedModel)
@@ -414,6 +426,7 @@ export const handleWithMessagesApi = async (
     {
       anthropicVersionHeader: c.req?.header("anthropic-version"),
       clientSignal: c.req?.raw?.signal,
+      ...(upstreamAbortSignal ? { upstreamAbortSignal } : {}),
       subagentMarker,
       requestId,
       sessionId,
@@ -470,7 +483,14 @@ export const handleWithMessagesApi = async (
           )
         }
       } catch (error) {
-        logger.warn("Messages stream interrupted:", error)
+        if (!upstreamAbortSignal?.aborted) {
+          logger.warn("Messages stream interrupted:", error)
+        }
+      }
+
+      if (upstreamAbortSignal?.aborted) {
+        recordUsage(usage)
+        return
       }
 
       if (!messageStopSeen && !errorSeen) {

@@ -297,6 +297,84 @@ test("periodic body data can outlive one inactivity window", async () => {
   expect(await response.text()).toBe("abcd")
 })
 
+test("an explicit abortSignal aborts an in-flight headers fetch", async () => {
+  let upstreamSignal: AbortSignal | undefined
+  ;(globalThis as unknown as { fetch: typeof fetch }).fetch = mock(
+    (_input: string | URL | Request, init?: RequestInit) => {
+      upstreamSignal = init?.signal as AbortSignal
+      return new Promise<Response>((_resolve, reject) => {
+        upstreamSignal?.addEventListener(
+          "abort",
+          () =>
+            reject(
+              upstreamSignal?.reason instanceof Error ?
+                upstreamSignal.reason
+              : new Error("aborted"),
+            ),
+          { once: true },
+        )
+      })
+    },
+  ) as unknown as typeof fetch
+
+  const abortController = new AbortController()
+  const responsePromise = fetchUpstreamWithLifecycle(
+    "https://upstream.example/chat/completions",
+    { method: "POST" },
+    {
+      abortSignal: abortController.signal,
+      headersTimeoutMs: 1000,
+      streamInactivityTimeoutMs: 1000,
+    },
+  )
+
+  abortController.abort(new Error("progress timeout"))
+  expect((await getRejectedError(responsePromise)).message).toBe(
+    "progress timeout",
+  )
+  expect(upstreamSignal?.aborted).toBe(true)
+})
+
+test("an explicit abortSignal aborts a stalled upstream body immediately", async () => {
+  let upstreamSignal: AbortSignal | undefined
+  let cancelledBodies = 0
+  ;(globalThis as unknown as { fetch: typeof fetch }).fetch = mock(
+    (_input: string | URL | Request, init?: RequestInit) => {
+      upstreamSignal = init?.signal as AbortSignal
+      return Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start() {},
+            cancel() {
+              cancelledBodies += 1
+            },
+          }),
+        ),
+      )
+    },
+  ) as unknown as typeof fetch
+
+  const abortController = new AbortController()
+  const response = await fetchUpstreamWithLifecycle(
+    "https://upstream.example/chat/completions",
+    { method: "POST" },
+    {
+      abortSignal: abortController.signal,
+      headersTimeoutMs: 1000,
+      streamInactivityTimeoutMs: 1000,
+    },
+  )
+
+  const pendingRead = response.body!.getReader().read()
+  abortController.abort(new Error("stream progress timeout"))
+
+  expect((await getRejectedError(pendingRead)).message).toBe(
+    "stream progress timeout",
+  )
+  expect(upstreamSignal?.aborted).toBe(true)
+  expect(cancelledBodies).toBe(1)
+})
+
 const lifecycleOptions = (
   clientSignal?: AbortSignal,
 ): {

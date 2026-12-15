@@ -22,12 +22,21 @@ interface ContinuationState {
   compactionHash: string | null
 }
 
+interface ResponseIdAlias {
+  clientId: string
+  upstreamId: string
+}
+
 interface OutputMarker {
   anchor: ContinuationAnchor | undefined
   assistant: boolean
 }
 
 const states = new WeakMap<PooledWebSocketConnection, ContinuationState>()
+const responseIdAliases = new WeakMap<
+  PooledWebSocketConnection,
+  ResponseIdAlias
+>()
 
 // Trace affinity identifies the current agent, independently of its root group.
 export function getResponsesContinuationSession(): string | undefined {
@@ -99,6 +108,16 @@ export function prepareResponsesContinuation<T extends ResponsesPayload>(
 ) {
   const previous = states.get(connection)
   const { input, previous_response_id: explicitPrevious } = payload
+  const alias = responseIdAliases.get(connection)
+  const resolvedPayload =
+    (
+      typeof explicitPrevious === "string"
+      && !connection.closed
+      && alias?.clientId === explicitPrevious
+      && alias.upstreamId !== explicitPrevious
+    ) ?
+      { ...payload, previous_response_id: alias.upstreamId }
+    : payload
   const eligible =
     Array.isArray(input)
     && explicitPrevious == null
@@ -124,10 +143,11 @@ export function prepareResponsesContinuation<T extends ResponsesPayload>(
         previous_response_id: previous.responseId,
         input: input.slice(start),
       }
-    : payload
+    : resolvedPayload
   // Track only opaque anchors and item roles, never output text.
   const outputItems = new Map<number, OutputMarker>()
   let candidate: ContinuationState | undefined
+  let clientResponseId: string | undefined
   let interruptedTerminal = false
   const markOutput = (item: ContinuationItem): OutputMarker => ({
     anchor: getAnchor(item),
@@ -136,8 +156,11 @@ export function prepareResponsesContinuation<T extends ResponsesPayload>(
 
   return {
     payload: outgoing,
-    usedPrevious: outgoing !== payload,
+    // Explicit-ID translation must never enable replaying a delta as full input.
+    usedPrevious: start >= 0,
     observe(event: ResponseStreamEvent): void {
+      if (!clientResponseId && "response" in event)
+        clientResponseId = event.response?.id
       if (event.type === "response.output_item.done") {
         outputItems.set(event.output_index, markOutput(event.item))
       }
@@ -153,10 +176,18 @@ export function prepareResponsesContinuation<T extends ResponsesPayload>(
       const completed =
         event.type === "response.completed"
         && event.response?.status === "completed"
-        && !clientSignal?.aborted
-      // An interrupted turn advances server history too. Never retry its parent
-      // if this response lacks an anchor that the client can replay.
-      if (interrupted) states.delete(connection)
+      // Completed and interrupted turns advance server history even without a
+      // replayable anchor. Their parent ID must never remain the latest ID.
+      if (completed || interrupted) {
+        states.delete(connection)
+        responseIdAliases.delete(connection)
+        if (event.response.id && !connection.closed) {
+          responseIdAliases.set(connection, {
+            clientId: clientResponseId || event.response.id,
+            upstreamId: event.response.id,
+          })
+        }
+      }
       if (
         !eligible
         || connection.closed

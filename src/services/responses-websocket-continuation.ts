@@ -1,5 +1,3 @@
-import consola from "consola"
-
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { prepareResponsesContinuation } from "~/lib/responses-continuation"
 import {
@@ -15,6 +13,7 @@ import {
   type PooledWebSocketRequest,
   type PooledWebSocketStreamOptions,
 } from "~/services/responses-websocket"
+import { isStaleResponsesPreviousIdMessage } from "~/services/responses-websocket-helpers"
 
 let logger: ReturnType<typeof createHandlerLogger> | undefined
 const getLogger = () =>
@@ -74,8 +73,9 @@ export async function* createContinuableResponsesWebSocketStream<
         && !clientSignal?.aborted
       ) {
         retry = true
-        consola.debug(
+        getLogger().info(
           "Responses websocket continuation unavailable; retrying full input",
+          { model: request.payload.model },
         )
         break
       }
@@ -122,6 +122,7 @@ function isPreviousResponseMiss(event: ResponseStreamEvent | null): boolean {
   return (
     code === "previous_response_not_found"
     || (event.error?.param ?? event.param) === "previous_response_id"
+    || isStaleResponsesPreviousIdMessage(message)
     || (message.includes("No tool call found for")
       && /(?:custom tool call|function call) output/u.test(message))
   )

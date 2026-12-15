@@ -10,6 +10,7 @@ import {
   setProviderConfig,
 } from "~/lib/config"
 import {
+  readCodexCliCredentials,
   readCodexCredentialStore,
   readGitHubToken,
   withCodexAccountMutationLock,
@@ -18,6 +19,7 @@ import {
 } from "~/lib/credential-store"
 import {
   isCodexCredentialsExpired,
+  isInvalidCodexRefreshTokenError,
   refreshCodexCredentials,
   type CodexCredentials,
 } from "~/lib/oauth/codex"
@@ -202,6 +204,7 @@ export async function persistCodexCredentials(
 export interface CodexRefreshDependencies {
   getCurrentCredentials: () => CodexCredentials | null
   persistCodexCredentials: (credentials: CodexCredentials) => Promise<void>
+  readFallbackCredentials?: () => Promise<CodexCredentials | null>
   refreshCodexCredentials: (
     credentials: CodexCredentials,
   ) => Promise<CodexCredentials>
@@ -222,8 +225,44 @@ function createCodexRefreshDependencies(
         expectedRefreshToken: credentials.refreshToken,
         runtimeGeneration: generation,
       }),
+    readFallbackCredentials: readCodexCliCredentials,
     refreshCodexCredentials,
   }
+}
+
+async function recoverCodexCredentialsFromFallback(
+  base: CodexCredentials,
+  dependencies: CodexRefreshDependencies,
+): Promise<CodexCredentials | null> {
+  const readFallback = dependencies.readFallbackCredentials
+  if (!readFallback) {
+    return null
+  }
+
+  let fallback: CodexCredentials | null
+  try {
+    fallback = await readFallback()
+  } catch (error) {
+    consola.debug("Failed to read fallback Codex CLI credentials:", error)
+    return null
+  }
+
+  if (
+    !fallback
+    || fallback.accountId !== base.accountId
+    || fallback.refreshToken === base.refreshToken
+  ) {
+    return null
+  }
+
+  consola.info(
+    `Recovered Codex credentials for account '${base.accountId}' from Codex CLI auth`,
+  )
+  if (!isCodexCredentialsExpired(fallback)) {
+    return fallback
+  }
+
+  return await dependencies.refreshCodexCredentials(fallback)
 }
 
 /**
@@ -287,7 +326,22 @@ export function refreshCodexCredentialsOnce(
       return rotated
     }
 
-    const refreshed = await refreshDependencies.refreshCodexCredentials(base)
+    let refreshed: CodexCredentials
+    try {
+      refreshed = await refreshDependencies.refreshCodexCredentials(base)
+    } catch (error) {
+      if (!isInvalidCodexRefreshTokenError(error)) {
+        throw error
+      }
+      const recovered = await recoverCodexCredentialsFromFallback(
+        base,
+        refreshDependencies,
+      )
+      if (!recovered) {
+        throw error
+      }
+      refreshed = recovered
+    }
     codexCredentialsPendingPersistence.set(refreshKey, refreshed)
     await refreshDependencies.persistCodexCredentials(refreshed)
     if (codexCredentialsPendingPersistence.get(refreshKey) === refreshed) {

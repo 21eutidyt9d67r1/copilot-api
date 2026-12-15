@@ -36,6 +36,7 @@ import type {
   ResponsesTransport,
 } from "~/lib/types/responses"
 import { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
+import { limitResponsesPayload } from "~/services/copilot/responses-payload-limit"
 
 import { handleResponsesViaMessages } from "./messages-handler"
 import { createResponsesStreamTerminalTracker } from "./stream-failure"
@@ -60,6 +61,7 @@ import {
 import consola from "consola"
 
 const logger = createHandlerLogger("responses-handler")
+const RESPONSES_HTTP_PAYLOAD_TARGET_BYTES = 1024 * 1024
 
 export const responsesHandlerDependencies = {
   createResponses: createCopilotResponses,
@@ -69,7 +71,13 @@ export const responsesHandlerDependencies = {
 }
 
 export const handleResponses = async (c: Context) => {
-  const payload = await c.req.json<ResponsesPayload>()
+  let payload = await c.req.json<ResponsesPayload>()
+  payload = limitResponsesPayload(
+    payload,
+    RESPONSES_HTTP_PAYLOAD_TARGET_BYTES,
+    RESPONSES_HTTP_PAYLOAD_TARGET_BYTES,
+    { allowAboveTarget: true },
+  )
   setPluginRequestModel(payload.model)
   const requestedModel = payload.model
   payload.model = responsesHandlerDependencies.resolveMappedModel(payload.model)

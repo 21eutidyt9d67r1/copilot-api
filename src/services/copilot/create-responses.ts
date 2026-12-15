@@ -30,6 +30,7 @@ import {
   logCopilotRateLimits,
 } from "~/lib/copilot-rate-limit"
 import { HTTPError } from "~/lib/error"
+import { createHandlerLogger } from "~/lib/logger"
 import { getResponsesContinuationSession } from "~/lib/responses-continuation"
 import { setPluginRequestActualModel } from "~/lib/request-context"
 import { state } from "~/lib/state"
@@ -40,6 +41,7 @@ import {
   decodeResponsesWebSocketChunk,
   encodePoolKeyPart,
   getResponsesStreamTerminalDisposition,
+  isStaleResponsesPreviousIdMessage,
 } from "~/services/responses-websocket-helpers"
 import { createResponsesHttpEventStream } from "~/services/responses-http"
 import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
@@ -59,6 +61,8 @@ interface ResponsesRequestOptions {
   transport?: ResponsesTransport
   clientSignal?: AbortSignal
 }
+
+const recoveryLogger = createHandlerLogger("copilot-responses-recovery")
 
 export const createResponses = async (
   payload: ResponsesPayload,
@@ -315,6 +319,49 @@ async function* createRecoverableResponsesWebSocketStream(
           break
         }
       }
+      if (event?.type === "error") {
+        const details = {
+          model: request.payload.model,
+          code: event.error?.code ?? event.code,
+          explicitPrevious:
+            typeof request.payload.previous_response_id === "string",
+          continuationSession: Boolean(continuationSession),
+          responseStarted,
+          inputItems:
+            Array.isArray(request.payload.input) ?
+              request.payload.input.length
+            : typeof request.payload.input,
+        }
+        if (
+          details.explicitPrevious
+          && details.code === "previous_response_not_found"
+        ) {
+          recoveryLogger.info(
+            "Requesting client full-input replay for stale previous response",
+            details,
+          )
+        } else {
+          recoveryLogger.warn(
+            "Unrecovered Responses websocket rejection",
+            details,
+          )
+        }
+      }
+      if (
+        event?.type === "response.completed"
+        && !request.payload.previous_response_id
+      ) {
+        recoveryLogger.info(
+          "Full-input Responses websocket request completed",
+          {
+            model: request.payload.model,
+            inputItems:
+              Array.isArray(request.payload.input) ?
+                request.payload.input.length
+              : typeof request.payload.input,
+          },
+        )
+      }
       if (event?.type.startsWith("response.")) responseStarted = true
       yield chunk
     }
@@ -393,9 +440,19 @@ const normalizeCopilotWebSocketEvent = (
   if (event.type === "response.completed") {
     logCopilotQuotaSnapshots(event.copilot_quota_snapshots)
   }
-  if (event.type !== "error" || !event.error) return false
+  if (event.type !== "error") return false
 
-  consola.warn("Copilot responses websocket stream error:", event.error)
+  const error = event.error ?? event
+  const stalePrevious = isStaleResponsesPreviousIdMessage(error.message ?? "")
+  if (!event.error && !stalePrevious) return false
+
+  consola.warn("Copilot responses websocket stream error:", error)
+  if (stalePrevious) {
+    error.code = "previous_response_not_found"
+    // Codex needs a nested error code to replay its full transcript safely.
+    event.error ??= { code: error.code, message: error.message }
+  }
+  if (!event.error) return false
   event.code = event.error.code
   event.message = event.error.message
   return true

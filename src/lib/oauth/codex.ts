@@ -61,6 +61,38 @@ export class CodexOAuthError extends Error {
   }
 }
 
+const INVALID_REFRESH_TOKEN_PATTERN =
+  /invalid_refresh_token|invalid_grant|refresh_token_reused|refresh_token_expired|invalid refresh token/iu
+const REFRESH_FAILURE_STATUS_PATTERN =
+  /^Codex token refresh failed \((400|401)\):/u
+
+export class CodexTokenRefreshError extends Error {
+  readonly status: number
+  readonly details: string
+
+  constructor(status: number, details: string, statusText: string) {
+    super(`Codex token refresh failed (${status}): ${details || statusText}`)
+    this.status = status
+    this.details = details
+    this.name = "CodexTokenRefreshError"
+  }
+}
+
+export function isInvalidCodexRefreshTokenError(error: unknown): boolean {
+  if (error instanceof CodexTokenRefreshError) {
+    return (
+      (error.status === 400 || error.status === 401)
+      && INVALID_REFRESH_TOKEN_PATTERN.test(error.details || error.message)
+    )
+  }
+
+  return (
+    error instanceof Error
+    && REFRESH_FAILURE_STATUS_PATTERN.test(error.message)
+    && INVALID_REFRESH_TOKEN_PATTERN.test(error.message)
+  )
+}
+
 function base64UrlEncode(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("base64url")
 }
@@ -301,8 +333,10 @@ async function refreshAccessToken(
 
   if (!response.ok) {
     const details = await response.text().catch(() => "")
-    throw new Error(
-      `Codex token refresh failed (${response.status}): ${details || response.statusText}`,
+    throw new CodexTokenRefreshError(
+      response.status,
+      details,
+      response.statusText,
     )
   }
 

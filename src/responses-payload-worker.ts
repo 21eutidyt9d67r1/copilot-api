@@ -1,19 +1,29 @@
 import type { ResponsesPayload } from "./lib/types/responses"
+import type { ResponsesPayloadWorkerRequest } from "./lib/responses-websocket-history"
 
 import { encode } from "gpt-tokenizer/encoding/o200k_base"
+import { parentPort } from "node:worker_threads"
 
+import {
+  restoreResponsesWebSocketInput,
+  serializeResponsesWebSocketRequest,
+} from "./lib/responses-websocket-history"
 import { limitResponsesWebSocketPayload } from "./services/copilot/responses-payload-limit"
 
 interface PayloadWorkerScope {
-  onmessage: ((event: MessageEvent<string>) => void) | null
+  onmessage:
+    | ((event: MessageEvent<ResponsesPayloadWorkerRequest | string>) => void)
+    | null
   postMessage(message: unknown): void
 }
 
-const workerScope = globalThis as unknown as PayloadWorkerScope
-
-workerScope.onmessage = (event: MessageEvent<string>) => {
+function processRequest(
+  input: ResponsesPayloadWorkerRequest | string,
+  reply: (message: unknown) => void,
+): void {
   try {
-    const payload = JSON.parse(event.data) as Record<string, unknown>
+    const request = typeof input === "string" ? { text: input } : input
+    const payload = JSON.parse(request.text) as Record<string, unknown>
     if (
       payload.type !== "response.create"
       && payload.type !== "response.cancel"
@@ -23,16 +33,20 @@ workerScope.onmessage = (event: MessageEvent<string>) => {
       )
     }
     if (payload.type === "response.cancel") {
-      workerScope.postMessage({ type: payload.type })
+      reply({ type: payload.type })
       return
     }
 
-    let requestPayload = limitResponsesWebSocketPayload({
-      ...Object.fromEntries(
-        Object.entries(payload).filter(([key]) => key !== "type"),
-      ),
-      stream: true,
-    } as ResponsesPayload)
+    const restored = restoreResponsesWebSocketInput(
+      {
+        ...Object.fromEntries(
+          Object.entries(payload).filter(([key]) => key !== "type"),
+        ),
+        stream: true,
+      } as ResponsesPayload,
+      request.history,
+    )
+    let requestPayload = limitResponsesWebSocketPayload(restored.payload)
     let estimatedPromptTokens = estimatePromptTokens(requestPayload)
     if (estimatedPromptTokens > 850_000) {
       const originalBytes = Buffer.byteLength(JSON.stringify(requestPayload))
@@ -58,15 +72,30 @@ workerScope.onmessage = (event: MessageEvent<string>) => {
         }
       }
     }
-    workerScope.postMessage({
-      body: JSON.stringify(requestPayload),
+    reply({
+      ...serializeResponsesWebSocketRequest(
+        requestPayload,
+        restored.historyApplied,
+      ),
       estimatedPromptTokens,
-      type: payload.type,
     })
   } catch (error) {
-    workerScope.postMessage({
+    reply({
       error: error instanceof Error ? error.message : String(error),
     })
+  }
+}
+
+if (typeof Bun === "undefined") {
+  if (!parentPort) throw new Error("Payload worker requires a parent port")
+  const port = parentPort
+  port.on("message", (input: ResponsesPayloadWorkerRequest | string) => {
+    processRequest(input, (message) => port.postMessage(message))
+  })
+} else {
+  const workerScope = globalThis as unknown as PayloadWorkerScope
+  workerScope.onmessage = (event) => {
+    processRequest(event.data, (message) => workerScope.postMessage(message))
   }
 }
 

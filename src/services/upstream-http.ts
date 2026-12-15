@@ -4,6 +4,7 @@ import {
 } from "~/lib/error"
 
 export interface UpstreamHttpLifecycleOptions {
+  abortSignal?: AbortSignal
   clientSignal?: AbortSignal
   headersTimeoutMs: number
   streamInactivityTimeoutMs: number
@@ -15,6 +16,7 @@ export async function fetchUpstreamWithLifecycle(
   options: UpstreamHttpLifecycleOptions,
 ): Promise<Response> {
   options.clientSignal?.throwIfAborted()
+  options.abortSignal?.throwIfAborted()
   const lifecycle = createRequestLifecycle(options)
 
   try {
@@ -46,6 +48,13 @@ const createRequestLifecycle = (
     controller.abort(new UpstreamHeadersTimeoutError(options.headersTimeoutMs))
   }, options.headersTimeoutMs)
 
+  const onAbortSignal = () => {
+    const reason = toAbortReason(options.abortSignal?.reason)
+    if (!controller.signal.aborted) controller.abort(reason)
+  }
+  options.abortSignal?.addEventListener("abort", onAbortSignal, { once: true })
+  if (options.abortSignal?.aborted) onAbortSignal()
+
   const clearHeadersTimer = () => {
     if (headersTimer === null) return
     clearTimeout(headersTimer)
@@ -56,6 +65,7 @@ const createRequestLifecycle = (
     if (finished) return
     finished = true
     clearHeadersTimer()
+    options.abortSignal?.removeEventListener("abort", onAbortSignal)
   }
 
   return {

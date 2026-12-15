@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
+import { readResponsesStreamEvent } from "~/lib/responses-stream-event"
 import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
 
 type ListenerEvent = {
@@ -46,7 +47,11 @@ class MockWebSocket {
   static readonly OPEN = 1
   static readonly CLOSING = 2
   static readonly CLOSED = 3
-  static continuationError: { code: string; param?: string } | null = null
+  static continuationError: {
+    code: string
+    param?: string
+    message?: string
+  } | null = null
   static rejection: { message: string; remaining: number } | null = null
   static errorAfterCreated = false
   static autoComplete = true
@@ -121,8 +126,8 @@ class MockWebSocket {
             JSON.stringify({
               type: "error",
               error: {
-                ...MockWebSocket.continuationError,
                 message: "continuation unavailable",
+                ...MockWebSocket.continuationError,
               },
             }),
           )
@@ -1347,6 +1352,11 @@ const continuationHistory = () => [
   ...continuationOutput,
   ...continuationInput,
 ]
+const staleContinuationError = {
+  code: "bad_request",
+  message:
+    "previous_response_id is not the most recent response in this session; starting a new conversation invalidates prior response IDs",
+}
 const getContinuationRequestId = () =>
   requestContext.getStore()?.sessionAffinity ?? "continuation"
 const sendContinuationTurn = async (
@@ -1383,6 +1393,33 @@ test("Copilot websocket continues an existing stable pool key and isolates agent
   expect(continuationRequest(1, 0).previous_response_id).toBeUndefined()
 })
 
+test("Copilot does not reuse an old ID after a text-only completion", async () => {
+  await withAffinity("text-only-completion", async () => {
+    await sendContinuationTurn([...continuationInput])
+    MockWebSocket.autoComplete = false
+    const socket = MockWebSocket.instances[0]
+    const history = continuationHistory()
+    const stream = sendContinuationTurn(history)
+    await waitFor(() => socket.sent.length === 2)
+    socket.emitMessage(
+      JSON.stringify({
+        type: "response.completed",
+        response: {
+          ...createResponsesResult("gpt-continuation", "resp-text-only"),
+          output: [continuationOutput[1]],
+        },
+      }),
+    )
+    await stream
+    MockWebSocket.autoComplete = true
+    const full = [...history, continuationOutput[1], ...continuationInput]
+    await sendContinuationTurn(full)
+    expect(MockWebSocket.instances).toHaveLength(1)
+    expect(continuationRequest(0, 2).previous_response_id).toBeUndefined()
+    expect(continuationRequest(0, 2).input).toEqual(full)
+  })
+})
+
 test("Copilot cancellation drains the old stream while the follow-up uses a separate connection", async () => {
   await withAffinity("copilot-cancel", async () => {
     await sendContinuationTurn([...continuationInput])
@@ -1407,7 +1444,8 @@ test("Copilot cancellation drains the old stream while the follow-up uses a sepa
     socket.completeLatestResponse()
     await cancelled
     await sendContinuationTurn(input)
-    expect(continuationRequest(0, 2).previous_response_id).toBe("resp-1")
+    expect(continuationRequest(0, 2).previous_response_id).toBeUndefined()
+    expect(continuationRequest(0, 2).input).toEqual(input)
     expect(MockWebSocket.instances).toHaveLength(2)
   })
 })
@@ -1417,6 +1455,11 @@ test.each([
   { code: "unsupported_parameter", param: "previous_response_id" },
   { code: "unknown_parameter", param: "previous_response_id" },
   { code: "invalid_request_body", param: "previous_response_id" },
+  staleContinuationError,
+  {
+    code: "bad_request",
+    message: "previous_response_id does not belong to this connection",
+  },
 ])(
   "retries a rejected automatic continuation once with full input (%j)",
   async (error) => {
@@ -1435,24 +1478,91 @@ test.each([
   },
 )
 
-test.each(["response-started", "other-error"])(
-  "does not replay a continuation after %s",
-  async (mode) => {
+test.each([
+  {
+    name: "response-started",
+    afterCreated: true,
+    error: { code: "previous_response_not_found" },
+  },
+  {
+    name: "stale-response-started",
+    afterCreated: true,
+    error: staleContinuationError,
+  },
+  {
+    name: "other-error",
+    afterCreated: false,
+    error: { code: "server_error" },
+  },
+  {
+    name: "unrelated-bad-request",
+    afterCreated: false,
+    error: { code: "bad_request", message: "Unsupported parameter: top_p" },
+  },
+])(
+  "does not replay a continuation after $name",
+  async ({ afterCreated, error }) => {
     await withAffinity("no-retry", async () => {
       await sendContinuationTurn([...continuationInput])
-      MockWebSocket.errorAfterCreated = mode === "response-started"
-      MockWebSocket.continuationError = {
-        code:
-          mode === "other-error" ? "server_error" : (
-            "previous_response_not_found"
-          ),
-      }
+      MockWebSocket.errorAfterCreated = afterCreated
+      MockWebSocket.continuationError = error
       const chunks = await sendContinuationTurn(continuationHistory())
       expect(chunks.some((chunk) => chunk.event === "error")).toBe(true)
     })
     expect(MockWebSocket.instances).toHaveLength(1)
   },
 )
+
+test("surfaces a failed full-input recovery without retrying again", async () => {
+  await withAffinity("bounded-stale-retry", async () => {
+    await sendContinuationTurn([...continuationInput])
+    MockWebSocket.rejection = {
+      message: staleContinuationError.message,
+      remaining: 2,
+    }
+    const chunks = await sendContinuationTurn(continuationHistory())
+    expect(chunks.filter((chunk) => chunk.event === "error")).toHaveLength(1)
+    expect(MockWebSocket.rejection.remaining).toBe(0)
+  })
+  expect(MockWebSocket.instances).toHaveLength(2)
+  expect(continuationRequest(0, 1).previous_response_id).toBe("resp-1")
+  expect(continuationRequest(1, 0).previous_response_id).toBeUndefined()
+  expect(continuationRequest(1, 0).input).toEqual(continuationHistory())
+})
+
+test("requests client replay instead of discarding an explicit stale response ID", async () => {
+  await withAffinity("explicit-stale-id", async () => {
+    MockWebSocket.continuationError = staleContinuationError
+    const stream = await createResponses(
+      {
+        model: "gpt-continuation",
+        stream: true,
+        input: [...continuationInput],
+        previous_response_id: "client-response",
+      },
+      {
+        requestId: getContinuationRequestId(),
+        initiator: "user",
+        transport: "websocket",
+        vision: false,
+      },
+    )
+    const chunks = await collectStreamChunks(stream as AsyncIterable<unknown>)
+    expect(chunks.filter((chunk) => chunk.event === "error")).toHaveLength(1)
+    expect(readResponsesStreamEvent(chunks[0])).toMatchObject({
+      code: "previous_response_not_found",
+      error: { code: "previous_response_not_found" },
+    })
+    expect(MockWebSocket.instances).toHaveLength(1)
+    const replayed = await sendContinuationTurn(continuationHistory())
+    expect(replayed.some((chunk) => chunk.event === "error")).toBe(false)
+  })
+  expect(MockWebSocket.instances).toHaveLength(2)
+  expect(continuationRequest(0, 0).previous_response_id).toBe("client-response")
+  expect(continuationRequest(0, 0).input).toEqual([...continuationInput])
+  expect(continuationRequest(1, 0).previous_response_id).toBeUndefined()
+  expect(continuationRequest(1, 0).input).toEqual(continuationHistory())
+})
 
 test("reconnected sockets send full history", async () => {
   await withAffinity("reconnect", async () => {

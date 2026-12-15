@@ -526,3 +526,213 @@ test("does not write a removed Codex account back when refreshing it", () => {
   })
   expect(output.store.accounts).toEqual([survivingCredentials])
 })
+
+test("recovers fresher same-account Codex CLI credentials when refresh token is invalid", async () => {
+  const stale = {
+    ...expiredCredentials,
+    accountId: "acct_cli_recover",
+    refreshToken: "revoked-refresh-token",
+  }
+  const cliFresh: CodexCredentials = {
+    accessToken: "cli-valid-access-token",
+    accountId: stale.accountId,
+    expiresAt: Date.now() + 60 * 60 * 1000,
+    refreshToken: "cli-fresh-refresh-token",
+  }
+  const persisted: Array<CodexCredentials> = []
+  let refreshCalls = 0
+
+  const result = await refreshCodexCredentialsOnce(stale, {
+    getCurrentCredentials: () => null,
+    persistCodexCredentials: (credentials) => {
+      persisted.push(credentials)
+      return Promise.resolve()
+    },
+    readFallbackCredentials: () => Promise.resolve(cliFresh),
+    refreshCodexCredentials: () => {
+      refreshCalls += 1
+      return Promise.reject(
+        new Error(
+          'Codex token refresh failed (401): {"error":{"code":"invalid_refresh_token","message":"Invalid refresh token."}}',
+        ),
+      )
+    },
+  })
+
+  expect(result).toEqual(cliFresh)
+  expect(refreshCalls).toBe(1)
+  expect(persisted).toEqual([cliFresh])
+})
+
+test("refreshes expired same-account Codex CLI credentials when gateway refresh token is invalid", async () => {
+  const stale = {
+    ...expiredCredentials,
+    accountId: "acct_cli_expired_recover",
+    refreshToken: "revoked-gateway-refresh",
+  }
+  const cliExpired: CodexCredentials = {
+    accessToken: "cli-expired-access",
+    accountId: stale.accountId,
+    expiresAt: 0,
+    refreshToken: "cli-newer-refresh",
+  }
+  const cliRotated: CodexCredentials = {
+    accessToken: "cli-rotated-access",
+    accountId: stale.accountId,
+    expiresAt: Date.now() + 60 * 60 * 1000,
+    refreshToken: "cli-rotated-refresh",
+  }
+  const seenRefreshTokens: Array<string> = []
+  const persisted: Array<CodexCredentials> = []
+
+  const result = await refreshCodexCredentialsOnce(stale, {
+    getCurrentCredentials: () => null,
+    persistCodexCredentials: (credentials) => {
+      persisted.push(credentials)
+      return Promise.resolve()
+    },
+    readFallbackCredentials: () => Promise.resolve(cliExpired),
+    refreshCodexCredentials: (credentials) => {
+      seenRefreshTokens.push(credentials.refreshToken)
+      if (credentials.refreshToken === stale.refreshToken) {
+        return Promise.reject(
+          new Error(
+            'Codex token refresh failed (401): {"error":{"code":"invalid_refresh_token"}}',
+          ),
+        )
+      }
+      return Promise.resolve(cliRotated)
+    },
+  })
+
+  expect(result).toEqual(cliRotated)
+  expect(seenRefreshTokens).toEqual([
+    stale.refreshToken,
+    cliExpired.refreshToken,
+  ])
+  expect(persisted).toEqual([cliRotated])
+})
+
+test("does not recover CLI credentials from a different account or identical refresh token", async () => {
+  const stale = {
+    ...expiredCredentials,
+    accountId: "acct_mismatch",
+    refreshToken: "revoked-refresh",
+  }
+  const error = new Error(
+    'Codex token refresh failed (401): {"error":{"code":"invalid_refresh_token"}}',
+  )
+
+  for (const fallback of [
+    { ...stale, accountId: "acct_other", refreshToken: "other-refresh" },
+    { ...stale, accessToken: "different-access" },
+  ]) {
+    const failure = await refreshCodexCredentialsOnce(stale, {
+      getCurrentCredentials: () => null,
+      persistCodexCredentials: () => Promise.resolve(),
+      readFallbackCredentials: () => Promise.resolve(fallback),
+      refreshCodexCredentials: () => Promise.reject(error),
+    }).catch((caught: unknown) => caught)
+    expect(failure).toBe(error)
+  }
+})
+
+test("recovers stale gateway credentials from CODEX_HOME auth.json and persists them", () => {
+  const tempDir = createTempDir()
+  const codexHome = path.join(tempDir, "codex-home")
+  fs.mkdirSync(codexHome, { recursive: true })
+  const staleAccount = {
+    accessToken: "stale-gateway-access",
+    accountId: "acct_sync",
+    expiresAt: 0,
+    refreshToken: "stale-gateway-refresh",
+    alias: "Primary",
+  }
+  const cliExp = Math.floor(Date.now() / 1000) + 3600
+  const cliAccessToken = `header.${Buffer.from(JSON.stringify({ exp: cliExp })).toString("base64url")}.signature`
+  fs.writeFileSync(
+    path.join(tempDir, "config.json"),
+    `${JSON.stringify({
+      providers: {
+        codex: {
+          accountId: staleAccount.accountId,
+          authType: "oauth2",
+          baseUrl: "https://chatgpt.com/backend-api",
+          enabled: true,
+          type: "openai-responses",
+        },
+      },
+    })}\n`,
+    "utf8",
+  )
+  fs.writeFileSync(
+    path.join(tempDir, "codex_credentials.json"),
+    `${JSON.stringify({ version: 1, accounts: [staleAccount] }, null, 2)}\n`,
+    "utf8",
+  )
+  fs.writeFileSync(
+    path.join(codexHome, "auth.json"),
+    JSON.stringify({
+      auth_mode: "chatgpt",
+      tokens: {
+        access_token: cliAccessToken,
+        account_id: staleAccount.accountId,
+        refresh_token: "fresh-cli-refresh",
+      },
+    }),
+    "utf8",
+  )
+
+  const script = `
+    globalThis.fetch = () => Promise.resolve(
+      Response.json(
+        { error: { code: "invalid_refresh_token", message: "Invalid refresh token." } },
+        { status: 401 },
+      ),
+    )
+
+    const { resolveProviderConfig } = await import("./src/lib/provider-resolver")
+    const { readCodexCredentialStore } = await import("./src/lib/credential-store")
+    const { stopCodexRefreshLoop } = await import("./src/lib/token")
+    const resolved = await resolveProviderConfig("codex")
+    console.log(JSON.stringify({
+      apiKey: resolved?.apiKey,
+      store: await readCodexCredentialStore(),
+    }))
+    stopCodexRefreshLoop()
+  `
+
+  const result = Bun.spawnSync({
+    cmd: [process.execPath, "--eval", script],
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      CODEX_HOME: codexHome,
+      COPILOT_API_HOME: tempDir,
+      COPILOT_API_OAUTH_APP: "",
+      COPILOT_API_ENTERPRISE_URL: "",
+    },
+  })
+
+  if (result.exitCode !== 0) {
+    throw new Error(decoder.decode(result.stderr))
+  }
+
+  const output = JSON.parse(decoder.decode(result.stdout).trim()) as {
+    apiKey?: string
+    store: {
+      accounts: Array<CodexCredentials & { alias?: string }>
+      version: number
+    }
+  }
+  expect(output.apiKey).toBe(cliAccessToken)
+  expect(output.store.accounts).toEqual([
+    {
+      accessToken: cliAccessToken,
+      accountId: staleAccount.accountId,
+      alias: "Primary",
+      expiresAt: cliExp * 1000,
+      refreshToken: "fresh-cli-refresh",
+    },
+  ])
+})

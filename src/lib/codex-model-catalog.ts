@@ -90,10 +90,17 @@ export function serializeCodexModelCatalog(
           ),
       )
     : models
+  const slugs = new Set(eligibleModels.map((model) => model.slug))
+  const isRedundantAlias = (slug: string): boolean => {
+    const separator = slug.indexOf("/")
+    return separator > 0 && slugs.has(slug.slice(separator + 1))
+  }
+  // Under the byte cap, keep distinct models before duplicate provider aliases.
   const ordered = [...eligibleModels].sort(
     (a, b) =>
       Number(options.explicitSlugs.has(b.slug))
-      - Number(options.explicitSlugs.has(a.slug)),
+        - Number(options.explicitSlugs.has(a.slug))
+      || Number(isRedundantAlias(a.slug)) - Number(isRedundantAlias(b.slug)),
   )
   for (const model of ordered) {
     const additionalBytes =

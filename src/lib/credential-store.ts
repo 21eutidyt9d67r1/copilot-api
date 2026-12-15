@@ -644,7 +644,7 @@ const codexCredentialStore = createOAuthCredentialStore(
   readCodexCliCredentials,
 )
 
-async function readCodexCliCredentials(): Promise<CodexCredentials | null> {
+export async function readCodexCliCredentials(): Promise<CodexCredentials | null> {
   const raw = await readOptionalFile(PATHS.CODEX_CLI_CREDENTIAL_PATH)
   if (!raw?.trim()) return null
   let value: unknown

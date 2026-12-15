@@ -2,7 +2,6 @@
 
 import { defineCommand } from "citty"
 import consola from "consola"
-import { serve } from "srvx"
 
 import { runProviderSetup } from "./auth"
 import { isGitHubCopilotEnabled } from "./lib/github-copilot-provider"
@@ -29,6 +28,7 @@ import {
 import { state } from "./lib/state"
 import { loadGatewayPlugins } from "./lib/gateway-plugins"
 import { registerProcessCleanup } from "./lib/process-cleanup"
+
 import { createWarningFileReporter } from "./lib/file-logging"
 import {
   closeResponsesWebSocket,
@@ -225,14 +225,13 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     return
   }
 
-  serve({
-    fetch: server.fetch,
-    hostname: binding.hostname,
-    port: options.port,
-    bun: {
-      idleTimeout: 0,
-    },
-  })
+  const { startNodeResponsesServer } = await import("./node-responses-server")
+  const nodeServer = startNodeResponsesServer(
+    server,
+    binding.hostname,
+    options.port,
+  )
+  registerProcessCleanup(() => nodeServer.close())
 }
 
 export const start = defineCommand({

@@ -79,6 +79,7 @@ export const createMessages = async (
   options: {
     anthropicVersionHeader?: string
     clientSignal?: AbortSignal
+    upstreamAbortSignal?: AbortSignal
     subagentMarker?: SubagentMarker | null
     requestId: string
     sessionId?: string
@@ -148,6 +149,7 @@ export const createMessages = async (
       body: JSON.stringify(payload),
     },
     {
+      abortSignal: options.upstreamAbortSignal,
       clientSignal: options.clientSignal,
       headersTimeoutMs: transportConfig.headersTimeoutMs,
       streamInactivityTimeoutMs: transportConfig.streamInactivityTimeoutMs,

@@ -183,8 +183,13 @@ export async function handleAlphaSearchRequest(
   }
 
   if (alphaSearchRouteDependencies.isAlphaSearchCodexPriorityEnabled()) {
-    const codexProviderConfig =
-      await alphaSearchRouteDependencies.resolveProviderConfig("codex")
+    let codexProviderConfig: ResolvedProviderConfig | null = null
+    try {
+      codexProviderConfig =
+        await alphaSearchRouteDependencies.resolveProviderConfig("codex")
+    } catch (error) {
+      logger.warn("alpha_search.codex_priority_fallback", { error })
+    }
     if (codexProviderConfig) {
       if (!payload.model.startsWith("gpt")) {
         payload.model = "gpt-5.6-luna"

@@ -1,6 +1,6 @@
 param(
   [string]$Root = "C:\Users\xlian\copilot-api",
-  [string]$BunPath = "Q:\.tools\.npm-global\node_modules\bun\bin\bun.exe",
+  [string]$NodePath = "C:\Program Files\nodejs\node.exe",
   [int]$Port = 4141
 )
 
@@ -32,8 +32,8 @@ function Start-Gateway {
   if (-not (Test-Path $entryPoint)) {
     throw "Gateway entry point not found: $entryPoint"
   }
-  if (-not (Test-Path $BunPath)) {
-    throw "Bun executable not found: $BunPath"
+  if (-not (Test-Path $NodePath)) {
+    throw "Node executable not found: $NodePath"
   }
 
   foreach ($name in @("gateway-stdout.log", "gateway-stderr.log")) {
@@ -44,7 +44,7 @@ function Start-Gateway {
   }
 
   $process = Start-Process `
-    -FilePath $BunPath `
+    -FilePath $NodePath `
     -ArgumentList @($entryPoint, "start", "--port", $Port) `
     -WorkingDirectory $Root `
     -WindowStyle Hidden `
@@ -58,7 +58,7 @@ function Start-Gateway {
 
 function Find-Gateway {
   $gatewayProcess = Get-CimInstance Win32_Process | Where-Object {
-    $_.ExecutablePath -eq $BunPath -and
+    $_.ExecutablePath -eq $NodePath -and
     $_.CommandLine -like "*$entryPoint*" -and
     $_.CommandLine -match "(?:--port\s+|--port=)$Port(?:\s|$)"
   } | Select-Object -First 1

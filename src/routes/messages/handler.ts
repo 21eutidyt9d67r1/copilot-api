@@ -76,6 +76,7 @@ export interface CompletionPayloadOptions {
   subagentMarker?: SubagentMarker | null
   sessionId?: string
   requestId?: string
+  upstreamAbortSignal?: AbortSignal
 }
 
 export async function handleCompletionPayload(
@@ -218,6 +219,9 @@ export async function handleCompletionPayload(
         compactType,
         logger,
         usageEndpoint: dispatchOptions.usageEndpoint,
+        ...(dispatchOptions.upstreamAbortSignal ?
+          { upstreamAbortSignal: dispatchOptions.upstreamAbortSignal }
+        : {}),
       },
     )
   }
@@ -249,6 +253,9 @@ export async function handleCompletionPayload(
       compactType,
       logger,
       usageEndpoint: dispatchOptions.usageEndpoint,
+      ...(dispatchOptions.upstreamAbortSignal ?
+        { upstreamAbortSignal: dispatchOptions.upstreamAbortSignal }
+      : {}),
     },
   )
 }
