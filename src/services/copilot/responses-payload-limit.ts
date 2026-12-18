@@ -6,24 +6,37 @@ import type {
   ResponsesPayload,
 } from "~/lib/types/responses"
 
+export class ResponsesPayloadTooLargeError extends Error {}
+
 export const limitResponsesPayload = <T extends ResponsesPayload>(
   payload: T,
   targetBytes = 25 * 1024 * 1024,
   triggerBytes = 30 * 1024 * 1024,
   options: { allowAboveTarget?: boolean } = {},
 ): T => {
-  const originalBytes = Buffer.byteLength(JSON.stringify(payload))
-  if (originalBytes <= triggerBytes || !Array.isArray(payload.input)) {
+  if (!Array.isArray(payload.input)) return payload
+  // Keep the single native serialization for short, ordinary requests.
+  if (payload.input.length < 64 && jsonBytes(payload) <= triggerBytes) {
     return payload
   }
+
+  // Measure the envelope and each JSON array element once. Long histories
+  // need not be materialized as one enormous temporary string.
+  const input = payload.input
+  const sizes = input.map(inputItemBytes)
+  const originalBytes =
+    jsonBytes({ ...payload, input: [] })
+    + Math.max(0, input.length - 1)
+    + sizes.reduce((total, bytes) => total + bytes, 0)
+  if (originalBytes <= triggerBytes) return payload
 
   const latestUserIndex = payload.input.findLastIndex(
     (item) => isRecord(item) && item.role === "user",
   )
-  const groups = collectHistoricalToolGroups(payload.input, latestUserIndex)
-  const messages = collectHistoricalMessages(payload.input, latestUserIndex)
+  const groups = collectHistoricalToolGroups(input, latestUserIndex, sizes)
+  const messages = collectHistoricalMessages(input, latestUserIndex, sizes)
   const omittedIndices = new Set<number>()
-  let prepared = payload
+  let preparedInput = input
   let estimatedBytes = originalBytes
   let preparedBytes = originalBytes
   let omittedGroupCount = 0
@@ -49,30 +62,26 @@ export const limitResponsesPayload = <T extends ResponsesPayload>(
     omittedMessageCount += 1
     nextMessageIndex += 1
   }
-  const rebuild = (): void => {
-    const input = payload.input as Array<ResponseInputItem>
-    const preparedInput = input.filter((_, index) => !omittedIndices.has(index))
-    const notice: ResponseInputMessage = {
+  let notice: ResponseInputMessage | undefined
+  const updateNotice = (): void => {
+    notice = {
       content: `[Gateway removed ${omittedGroupCount} oldest completed historical tool group(s), containing ${omittedItemCount} item(s), and ${omittedMessageCount} oldest historical conversation item(s) to reduce this request to the ${(targetBytes / 1024 / 1024).toFixed(2)} MiB transport target. System/developer instructions, the latest user message, and active tools are preserved.]`,
       role: "developer",
       type: "message",
     }
-    preparedInput.splice(
-      Math.max(0, latestUserIndex - omittedIndices.size),
-      0,
-      notice,
-    )
-    prepared = { ...payload, input: preparedInput }
-    preparedBytes = Buffer.byteLength(JSON.stringify(prepared))
+    // At least the latest user item remains. Removing an item also removes
+    // one comma; inserting the notice adds one back.
+    preparedBytes =
+      estimatedBytes + Buffer.byteLength(JSON.stringify(notice)) + 1
   }
 
   while (estimatedBytes > targetBytes - 256 && nextGroupIndex < groups.length) {
     omitNextGroup()
   }
-  if (omittedIndices.size > 0) rebuild()
+  if (omittedIndices.size > 0) updateNotice()
   while (preparedBytes > targetBytes && nextGroupIndex < groups.length) {
     omitNextGroup()
-    rebuild()
+    updateNotice()
   }
   while (
     estimatedBytes > targetBytes - 256
@@ -80,18 +89,19 @@ export const limitResponsesPayload = <T extends ResponsesPayload>(
   ) {
     omitNextMessage()
   }
-  if (omittedMessageCount > 0) rebuild()
+  if (omittedMessageCount > 0) updateNotice()
   while (preparedBytes > targetBytes && nextMessageIndex < messages.length) {
     omitNextMessage()
-    rebuild()
+    updateNotice()
   }
   const truncateToolOutputsTo = (maxOutputBytes: number): void => {
-    if (preparedBytes <= targetBytes || !Array.isArray(prepared.input)) return
-    const preparedInput = prepared.input.slice()
+    if (preparedBytes <= targetBytes) return
     const candidates = preparedInput
       .flatMap((item, index) => {
         if (
-          !isRecord(item)
+          sizes[index] <= maxOutputBytes
+          || omittedIndices.has(index)
+          || !isRecord(item)
           || typeof item.type !== "string"
           || !item.type.endsWith("_output")
           || item.status === "in_progress"
@@ -101,7 +111,7 @@ export const limitResponsesPayload = <T extends ResponsesPayload>(
         }
         return [
           {
-            bytes: Buffer.byteLength(JSON.stringify(item)),
+            bytes: sizes[index],
             index,
           },
         ]
@@ -112,31 +122,49 @@ export const limitResponsesPayload = <T extends ResponsesPayload>(
       if (preparedBytes <= targetBytes) break
       const item = preparedInput[candidate.index]
       if (!isRecord(item)) continue
+      const output = truncateToolOutput(item.output, maxOutputBytes)
+      if (output === item.output) continue
       const replacement = {
         ...item,
-        output: truncateToolOutput(item.output, maxOutputBytes),
+        output,
       } as ResponseInputItem
       const replacementBytes = Buffer.byteLength(JSON.stringify(replacement))
       if (replacementBytes >= candidate.bytes) continue
+      if (preparedInput === input) preparedInput = input.slice()
       preparedInput[candidate.index] = replacement
+      sizes[candidate.index] = replacementBytes
       truncatedOutputIndices.add(candidate.index)
       truncatedOutputBytes += candidate.bytes - replacementBytes
-      prepared = { ...prepared, input: preparedInput }
-      preparedBytes = Buffer.byteLength(JSON.stringify(prepared))
+      // The item stays in the same array slot, so commas, the notice, and
+      // every other serialized byte are unchanged.
+      preparedBytes -= candidate.bytes - replacementBytes
     }
   }
   truncateToolOutputsTo(64 * 1024)
   truncateToolOutputsTo(8 * 1024)
   if (preparedBytes > targetBytes) {
     const message = `Responses payload remains too large after removing completed historical tool groups and old conversation items: ${preparedBytes} bytes (target ${targetBytes})`
-    if (!options.allowAboveTarget) throw new Error(message)
+    if (!options.allowAboveTarget)
+      throw new ResponsesPayloadTooLargeError(message)
     consola.warn(`${message}; sending remaining protected content`)
   }
 
   consola.warn(
     `Compacted oversized Responses payload from ${originalBytes} to ${preparedBytes} bytes; omitted ${omittedGroupCount} oldest completed historical tool group(s) containing ${omittedItemCount} item(s) and ${omittedMessageCount} oldest historical conversation item(s), and truncated ${truncatedOutputIndices.size} completed tool output(s) by ${truncatedOutputBytes} bytes`,
   )
-  return prepared
+  if (notice) {
+    preparedInput = preparedInput.filter(
+      (_, index) => !omittedIndices.has(index),
+    )
+    preparedInput.splice(
+      Math.max(0, latestUserIndex - omittedIndices.size),
+      0,
+      notice,
+    )
+  }
+  return preparedInput === input ? payload : (
+      { ...payload, input: preparedInput }
+    )
 }
 
 export const limitResponsesWebSocketPayload = limitResponsesPayload
@@ -150,6 +178,7 @@ interface HistoricalToolGroup {
 const collectHistoricalToolGroups = (
   input: Array<ResponseInputItem>,
   latestUserIndex: number,
+  sizes: Array<number>,
 ): Array<HistoricalToolGroup> => {
   if (latestUserIndex <= 0) return []
   const groups = new Map<
@@ -182,7 +211,7 @@ const collectHistoricalToolGroups = (
       indices: [],
       lastIndex: index,
     }
-    group.bytes += Buffer.byteLength(JSON.stringify(item)) + 1
+    group.bytes += sizes[index] + 1
     group.indices.push(index)
     group.lastIndex = index
     group.inProgress ||= item.status === "in_progress"
@@ -208,6 +237,7 @@ interface HistoricalMessage {
 const collectHistoricalMessages = (
   input: Array<ResponseInputItem>,
   latestUserIndex: number,
+  sizes: Array<number>,
 ): Array<HistoricalMessage> =>
   input.flatMap((item, index) => {
     if (index >= latestUserIndex || !isRecord(item)) return []
@@ -217,11 +247,32 @@ const collectHistoricalMessages = (
       || (item.type === "message"
         && (item.role === "user" || item.role === "assistant"))
     if (!removable) return []
-    return [{ bytes: Buffer.byteLength(JSON.stringify(item)) + 1, index }]
+    return [{ bytes: sizes[index] + 1, index }]
   })
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === "object"
+
+const jsonBytes = (value: unknown): number =>
+  Buffer.byteLength(JSON.stringify(value))
+
+const inputItemBytes = (item: ResponseInputItem): number => {
+  // Long printable ASCII fields such as encrypted context need no escaping.
+  // Leave quotes, backslashes, control characters and Unicode to JSON itself.
+  if (isRecord(item)) {
+    for (const key of ["encrypted_content", "content", "output"]) {
+      const text = item[key]
+      if (
+        typeof text === "string"
+        && text.length >= 1024
+        && !/[^\x20-\x7e]|["\\]/u.test(text)
+      ) {
+        return jsonBytes({ ...item, [key]: "" }) + text.length
+      }
+    }
+  }
+  return jsonBytes(item)
+}
 
 const truncateToolOutput = (output: unknown, maxBytes: number): string => {
   const serialized =

@@ -36,6 +36,61 @@ test("removes complete historical tool groups, preserving messages and active to
   expect(payload.input).toHaveLength(6)
 })
 
+test("counts only the exact wire bytes across escapes and multi-byte content", () => {
+  const payload: ResponsesPayload = {
+    model: "gpt-test",
+    input: [
+      ...Array.from({ length: 65 }, (_, index) => ({
+        type: "message" as const,
+        role: "assistant" as const,
+        content: "a".repeat(1200) + index,
+      })),
+      { type: "message", role: "user", content: "Keep this" },
+      {
+        type: "reasoning",
+        encrypted_content: "a0+/=".repeat(1500),
+        summary: [],
+      },
+      {
+        type: "message",
+        role: "developer",
+        content: "b".repeat(1300) + '中文📞\u0000\n\\"\ud800',
+      },
+    ],
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(payload))
+  expect(limitResponsesPayload(payload, bytes, bytes)).toBe(payload)
+  const shortened = limitResponsesPayload(payload, bytes - 1, bytes - 1)
+  expect(JSON.stringify(shortened)).toContain(
+    "1 oldest historical conversation",
+  )
+  expect(shortened.input?.slice(-3)).toEqual(payload.input?.slice(-3))
+})
+
+test("stops exactly at the limit after shortening one of two equal-sized tool results", () => {
+  const pair = (call_id: string) => ({
+    type: "function_call_output" as const,
+    call_id,
+    output: "a".repeat(110000),
+  })
+  const before = pair("a")
+  const second = pair("b")
+  const payload: ResponsesPayload = {
+    model: "gpt-test",
+    input: [{ type: "message", role: "user", content: "keep" }, before, second],
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(payload))
+  // The two line breaks around the truncation notice are escaped in JSON.
+  const boundary = bytes - (before.output.length - 64 * 1024) + 2
+  const one = limitResponsesPayload(payload, boundary, boundary)
+  expect(Buffer.byteLength(JSON.stringify(one))).toBe(boundary)
+  expect(one.input?.[2]).toBe(second)
+  const both = limitResponsesPayload(payload, boundary - 1, boundary - 1)
+  expect(both.input?.[2]).not.toBe(second)
+  expect(before.output.length).toBe(110000)
+  expect(second.output.length).toBe(110000)
+})
+
 test("leaves small requests unchanged and refuses to discard messages or unfinished tools", () => {
   const small: ResponsesPayload = { model: "gpt-test", input: "hello" }
   expect(limitResponsesWebSocketPayload(small)).toBe(small)

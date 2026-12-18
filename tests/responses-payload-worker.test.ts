@@ -55,6 +55,22 @@ test("worker estimates mixed plaintext without counting encrypted state", () => 
   })
 })
 
+test("reusing sampled text still scales tokens to each input's full length", () => {
+  const ask = (text: string) => {
+    postMessage.mockClear()
+    return prepare({ type: "response.create", model: "gpt-test", input: text })
+  }
+  const sample = "abcd1234".repeat(1024)
+  const empty = ask("").estimatedPromptTokens as number
+  const once = ask(sample).estimatedPromptTokens as number
+  const twice = ask(sample + sample)
+  expect(twice.estimatedPromptTokens).toBe(empty + 2 * (once - empty))
+  expect(JSON.parse(twice.body as string)).toMatchObject({
+    input: sample + sample,
+  })
+  expect(ask(sample).estimatedPromptTokens).toBe(once)
+})
+
 test("worker reduces oversized historical tool tokens and retains the latest user message", () => {
   const prepared = prepare({
     type: "response.create",
@@ -83,4 +99,7 @@ test("worker retains an oversized current turn when there is no completed histor
   })
   expect(prepared.error).toBeUndefined()
   expect(prepared.estimatedPromptTokens).toBeGreaterThan(850000)
+  expect(JSON.parse(prepared.body as string)).toMatchObject({
+    input: [{ role: "user", content: "token ".repeat(1000000) }],
+  })
 })

@@ -1,14 +1,18 @@
 import type { ResponsesPayload } from "./lib/types/responses"
 import type { ResponsesPayloadWorkerRequest } from "./lib/responses-websocket-history"
 
-import { encode } from "gpt-tokenizer/encoding/o200k_base"
+import { countTokens } from "gpt-tokenizer/encoding/o200k_base"
+import { createHash } from "node:crypto"
 import { parentPort } from "node:worker_threads"
 
 import {
   restoreResponsesWebSocketInput,
   serializeResponsesWebSocketRequest,
 } from "./lib/responses-websocket-history"
-import { limitResponsesWebSocketPayload } from "./services/copilot/responses-payload-limit"
+import {
+  limitResponsesWebSocketPayload,
+  ResponsesPayloadTooLargeError,
+} from "./services/copilot/responses-payload-limit"
 
 interface PayloadWorkerScope {
   onmessage:
@@ -62,14 +66,9 @@ function processRequest(
         )
         estimatedPromptTokens = estimatePromptTokens(requestPayload)
       } catch (error) {
-        if (
-          !(error instanceof Error)
-          || !error.message.includes(
-            "remains too large after removing all completed historical tool groups",
-          )
-        ) {
-          throw error
-        }
+        // Token estimates are advisory: retain the request that already
+        // passed the hard transport limit when there is no safe reduction.
+        if (!(error instanceof ResponsesPayloadTooLargeError)) throw error
       }
     }
     reply({
@@ -101,6 +100,25 @@ if (typeof Bun === "undefined") {
 
 const TOKEN_SAMPLE_CHARS = 4096
 
+// Workers handle successive turns of the same long conversation. Keep only
+// bounded digests and counts, never the prompt or any model output.
+const MAX_CACHED_COUNTS = 16_384
+const tokenCounts = new Map<string, number>()
+
+function countText(text: string): number {
+  if (text.length < 128) return countTokens(text)
+
+  // Use code units so even unpaired surrogates in a sample stay distinct.
+  const digest = createHash("sha256").update(text, "utf16le").digest("base64")
+  const cached = tokenCounts.get(digest)
+  if (cached !== undefined) return cached
+
+  const tokens = countTokens(text)
+  if (tokenCounts.size >= MAX_CACHED_COUNTS) tokenCounts.clear()
+  tokenCounts.set(digest, tokens)
+  return tokens
+}
+
 const estimatePromptTokens = (payload: ResponsesPayload): number =>
   Math.ceil(estimateValueTokens(payload))
 
@@ -124,7 +142,7 @@ const estimateValueTokens = (value: unknown, key?: string): number => {
     return Object.entries(value as Record<string, unknown>).reduce<number>(
       (total, [entryKey, entryValue]) =>
         total
-        + encode(entryKey).length
+        + countText(entryKey)
         + estimateValueTokens(entryValue, entryKey)
         + 1,
       0,
@@ -135,9 +153,9 @@ const estimateValueTokens = (value: unknown, key?: string): number => {
 
 const estimateStringTokens = (value: string): number => {
   if (value.length <= TOKEN_SAMPLE_CHARS * 2) {
-    return encode(value).length
+    return countText(value)
   }
   const sample =
     value.slice(0, TOKEN_SAMPLE_CHARS) + value.slice(-TOKEN_SAMPLE_CHARS)
-  return (encode(sample).length / sample.length) * value.length
+  return (countText(sample) / sample.length) * value.length
 }
